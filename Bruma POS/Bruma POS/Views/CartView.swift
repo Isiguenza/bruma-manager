@@ -147,35 +147,54 @@ struct CartView: View {
         }
     }
     
-    /// Barra de tickets separados de la mesa — cada pill es una orden
-    /// independiente (de "dividir en tickets separados"); tocarla la carga
-    /// en el carrito para verla/cobrarla con el flujo normal de pago.
-    @ViewBuilder
+    /// Barra de tickets separados de la mesa — cada tarjeta es una orden
+    /// independiente por cobrar; tocarla la abre en el carrito.
     private func splitTicketsBar(_ tickets: [Order]) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(tickets) { ticket in
-                    let isSelected = vm.currentOrderId == ticket.id
-                    let isPaid = ticket.paymentStatus == "paid"
-                    Button {
-                        vm.selectSplitTicket(ticket)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: isPaid ? "checkmark.circle.fill" : "circle")
-                                .font(.caption)
-                                .foregroundColor(isPaid ? .green : .white.opacity(0.6))
-                            Text("Ticket #\(ticket.orderNumber)")
-                                .font(.caption.weight(.semibold))
+        VStack(alignment: .leading, spacing: 8) {
+            Text("\(tickets.count) tickets por cobrar")
+                .font(.caption.weight(.medium))
+                .foregroundColor(.gray)
+                .padding(.horizontal, 16)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(tickets) { ticket in
+                            let isSelected = vm.currentOrderId == ticket.id
+                            Button {
+                                Haptics.tap()
+                                vm.selectSplitTicket(ticket)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("#\(String(ticket.orderNumber))")
+                                        .font(.caption.weight(.semibold))
+                                        .opacity(0.75)
+                                    Text(vm.formatCurrency(isSelected ? vm.cartTotal : Double(ticket.subtotal ?? "") ?? 0))
+                                        .font(.subheadline.weight(.bold))
+                                        .monospacedDigit()
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .frame(height: 52)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .fill(isSelected ? Color.blue : Color.white.opacity(0.06))
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                            .id(ticket.id)
                         }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
                     }
-                    .modifier(FlatPill(isSelected: isSelected, color: isPaid ? .green : .blue))
+                    .padding(.horizontal, 12)
+                }
+                .onChange(of: vm.currentOrderId) { _, id in
+                    guard let id else { return }
+                    withAnimation { proxy.scrollTo(id, anchor: .center) }
                 }
             }
-            .padding(.horizontal, 12)
         }
+        .disabled(!vm.canSwitchTicket)
         .padding(.bottom, 8)
     }
 

@@ -1,687 +1,364 @@
 import SwiftUI
 
-// Total de una línea del carrito ya con promo aplicada (precio de línea completa).
-private func lineTotal(_ item: CartItem) -> Double {
-    (item.originalPrice ?? item.unitPrice) * Double(item.quantity) - (item.promotionDiscount ?? 0)
-}
-
-// Precio por unidad, prorrateado sobre el total de línea (consistente con
-// cómo el backend reparte subtotales al partir un item entre tickets).
-private func perUnitTotal(_ item: CartItem) -> Double {
-    guard item.quantity > 0 else { return 0 }
-    return lineTotal(item) / Double(item.quantity)
-}
-
-// MARK: - Split Bill Mode View
-
-struct SplitBillModeView: View {
+/// Dividir la cuenta en tickets, todo en una pantalla: arriba los tickets con su
+/// total, abajo la cuenta completa con precios. Se elige un ticket y se toca lo
+/// que va en él. Los incluidos de un paquete van dentro de su tarjeta, como en
+/// el carrito, y siempre siguen a su platillo.
+struct SplitBillView: View {
     @ObservedObject var vm: POSViewModel
 
-    private var centroItemCount: Int {
-        vm.cart.filter { $0.seat == "C" }.count
-    }
+    private static let palette: [Color] = [.blue, .purple, .orange, .teal, .pink, .green, .indigo, .red]
+    static func color(_ ticket: Int) -> Color { palette[ticket % palette.count] }
+
+    private var activeTicket: Int { vm.currentPersonIndex }
 
     var body: some View {
         VStack(spacing: 0) {
-            // Header
-            HStack {
-                Text("Dividir en Tickets")
-                    .font(.title2.weight(.bold))
-                    .foregroundColor(.white)
-                Spacer()
-                Button {
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.82)) {
-                        vm.paymentStep = "payment"
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                        Text("Regresar")
-                    }
-                    .font(.subheadline.weight(.medium))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 16)
-                    .frame(height: 42)
-                }
-                .buttonStyle(.flatCapsuleNeutral)
-            }
-            .padding(.horizontal, 24)
-            .padding(.top, 16)
-            .padding(.bottom, 8)
-
+            header
+            ticketStrip
             ScrollView(showsIndicators: false) {
-                VStack(spacing: 16) {
-                    // Info summary
-                    HStack(spacing: 14) {
-                        Image(systemName: "person.2.fill")
-                            .font(.title2)
-                            .foregroundColor(.blue)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("\(vm.guestCount) asiento\(vm.guestCount == 1 ? "" : "s")")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundColor(.white)
-                            Text("\(vm.cart.count) producto\(vm.cart.count == 1 ? "" : "s") · \(centroItemCount) centro")
-                                .font(.caption)
-                                .foregroundColor(.gray)
-                        }
-                        Spacer()
-                        Text(vm.formatCurrency(vm.cartTotal))
-                            .font(.headline.weight(.bold))
-                            .foregroundColor(.white)
-                    }
-                    .padding(16)
-                    .modifier(FlatCard())
-
-                    // Por Asiento
-                    splitModeRow(
-                        title: "Por Asiento",
-                        subtitle: "Agrupa lo que ya está marcado A1, A2… — solo confirmas el centro",
-                        icon: "person.crop.rectangle.stack.fill",
-                        color: .blue
-                    ) {
-                        vm.initSplitBySeat()
-                        withAnimation(.spring(response: 0.4, dampingFraction: 0.82)) {
-                            vm.paymentStep = "split-seat-assign"
-                        }
-                    }
-
-                    // Personalizado
-                    splitModeRow(
-                        title: "Personalizado",
-                        subtitle: "Tú eliges qué va a cada asiento, item por item (y cuántos si hay varios)",
-                        icon: "hand.tap.fill",
-                        color: .purple
-                    ) {
-                        vm.initSplitCustom()
-                        withAnimation(.spring(response: 0.4, dampingFraction: 0.82)) {
-                            vm.paymentStep = "split-assign"
-                        }
+                LazyVStack(spacing: 8) {
+                    ForEach(vm.splittableItems, id: \.splitRowId) { item in
+                        SplitItemCard(vm: vm, item: item, ticket: activeTicket)
                     }
                 }
                 .padding(.horizontal, 24)
-                .padding(.top, 8)
-                .padding(.bottom, 32)
-                .frame(maxWidth: 520)
+                .padding(.vertical, 12)
             }
-            .scrollEdgeEffectStyle(.soft, for: .top)
+            footer
         }
     }
 
-    /// Fila compacta de una línea (icono + título + subtítulo + chevron) en
-    /// vez de la tarjeta grande con círculo de color de 56px que había antes.
-    @ViewBuilder
-    private func splitModeRow(title: String, subtitle: String, icon: String, color: Color, action: @escaping () -> Void) -> some View {
+    private var header: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Dividir cuenta")
+                    .font(.title2.weight(.bold))
+                    .foregroundColor(.white)
+                Text("Elige un ticket y toca lo que va en él")
+                    .font(.subheadline)
+                    .foregroundColor(.gray)
+            }
+            Spacer(minLength: 12)
+            headerPill("Por asiento") { vm.splitBySeat() }
+            headerPill("Limpiar") { vm.itemAssignments = [:] }
+                .disabled(vm.splitFilledTickets.isEmpty)
+            Button {
+                withAnimation(.spring(response: 0.4, dampingFraction: 0.82)) {
+                    vm.paymentStep = "payment"
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 15, weight: .bold))
+                    .frame(width: 44, height: 44)
+            }
+            .buttonStyle(.flatCircleNeutral)
+            .accessibilityLabel("Regresar al cobro")
+        }
+        .disabled(vm.confirmingOrder)
+        .padding(.horizontal, 24)
+        .padding(.top, 16)
+        .padding(.bottom, 12)
+    }
+
+    private func headerPill(_ title: String, action: @escaping () -> Void) -> some View {
         Button {
             Haptics.tap()
-            action()
+            withAnimation(.snappy, action)
         } label: {
-            HStack(spacing: 14) {
-                Image(systemName: icon)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(color)
-                    .frame(width: 34, height: 34)
-                    .background(Circle().fill(color.opacity(0.16)))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(.white)
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundColor(.gray)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(Color(white: 0.4))
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 15)
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 16)
+                .frame(height: 44)
         }
         .buttonStyle(.flatCapsuleNeutral)
     }
-}
 
-// MARK: - Quantity Stepper (para líneas con cantidad > 1)
-
-/// Fila reusable para asignar cuántas unidades de un item le tocan al
-/// asiento/ticket actual, cuando el item tiene cantidad > 1. Con cantidad 1
-/// se comporta como un simple on/off.
-private struct QuantityAssignRow: View {
-    @ObservedObject var vm: POSViewModel
-    let cartIndex: Int
-    let personIndex: Int
-    var accentColor: Color = .blue
-
-    private var item: CartItem { vm.cart[cartIndex] }
-
-    private var assignedHere: Int {
-        vm.itemAssignments[personIndex]?[cartIndex] ?? 0
-    }
-
-    private var assignedElsewhere: Int {
-        vm.itemAssignments
-            .filter { $0.key != personIndex }
-            .reduce(0) { $0 + ($1.value[cartIndex] ?? 0) }
-    }
-
-    private var availableToAssign: Int {
-        max(0, item.quantity - assignedElsewhere - assignedHere)
-    }
-
-    private func setAssigned(_ qty: Int) {
-        guard item.parentLocalId == nil else { return }
-        if qty <= 0 {
-            vm.itemAssignments[personIndex]?.removeValue(forKey: cartIndex)
-        } else {
-            vm.itemAssignments[personIndex, default: [:]][cartIndex] = qty
-        }
-    }
-
-    var body: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(item.productName)
-                    .font(.subheadline)
-                    .foregroundColor(.white)
-                if item.quantity > 1 {
-                    Text("\(assignedHere) de \(item.quantity) asignados aquí")
-                        .font(.caption2)
-                        .foregroundColor(.gray)
-                } else if item.seat == "C" {
-                    Text("Centro")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundColor(.orange)
-                }
-            }
-
-            Spacer()
-
-            Text(vm.formatCurrency(perUnitTotal(item) * Double(assignedHere)))
-                .font(.caption.weight(.semibold))
-                .foregroundColor(.gray)
-
-            if item.quantity > 1 {
-                HStack(spacing: 6) {
-                    Button {
-                        setAssigned(assignedHere - 1)
-                    } label: {
-                        Image(systemName: "minus.circle.fill")
-                            .foregroundColor(assignedHere > 0 ? .red.opacity(0.8) : .white.opacity(0.15))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(assignedHere <= 0)
-
-                    Text("\(assignedHere)")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundColor(.white)
-                        .frame(minWidth: 18)
-                        .contentTransition(.numericText())
-                        .animation(.snappy, value: assignedHere)
-
+    private var ticketStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                ForEach(0..<vm.splitTicketCount, id: \.self) { ticketCard($0) }
+                if vm.splitTicketCount < 12 {
                     Button {
                         Haptics.tap()
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
-                            setAssigned(assignedHere + 1)
+                        withAnimation(.snappy) {
+                            vm.splitTicketCount += 1
+                            vm.currentPersonIndex = vm.splitTicketCount - 1
                         }
                     } label: {
-                        Image(systemName: "plus.circle.fill")
-                            .foregroundColor(availableToAssign > 0 ? accentColor : .white.opacity(0.15))
+                        Image(systemName: "plus")
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundColor(.gray)
+                            .frame(width: 60, height: 92)
+                            .background(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.18), style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
+                            )
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(availableToAssign <= 0)
+                    .accessibilityLabel("Agregar ticket")
                 }
-            } else {
-                Button {
-                    Haptics.tap()
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
-                        setAssigned(assignedHere > 0 ? 0 : 1)
-                    }
-                } label: {
-                    Image(systemName: assignedHere > 0 ? "checkmark.square.fill" : "square")
-                        .font(.title3)
-                        .foregroundColor(assignedHere > 0 ? accentColor : (assignedElsewhere > 0 ? .white.opacity(0.2) : .gray))
-                }
-                .buttonStyle(.plain)
-                .disabled(assignedElsewhere > 0)
-            }
-        }
-        .padding(10)
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(assignedHere > 0 ? accentColor.opacity(0.1) : Color.white.opacity(0.04))
-        )
-    }
-}
-
-// MARK: - Split Seat View (Por Asiento)
-
-struct SplitSeatView: View {
-    @ObservedObject var vm: POSViewModel
-
-    private var allAssignedCartIndices: Set<Int> {
-        Set(vm.itemAssignments.values.flatMap { $0.keys })
-    }
-
-    // Items del centro que todavía tienen cantidad sin repartir entre asientos.
-    private var centroItemsWithRemaining: [Int] {
-        vm.cart.indices.filter { ci in
-            guard vm.cart[ci].seat == "C", vm.cart[ci].parentLocalId == nil else { return false }
-            let assigned = vm.itemAssignments.values.reduce(0) { $0 + ($1[ci] ?? 0) }
-            return assigned < vm.cart[ci].quantity
-        }
-    }
-
-    private func seatTotal(_ seatIndex: Int) -> Double {
-        (vm.itemAssignments[seatIndex] ?? [:]).reduce(0.0) { sum, entry in
-            let (ci, qty) = entry
-            guard ci < vm.cart.count else { return sum }
-            return sum + perUnitTotal(vm.cart[ci]) * Double(qty)
-        }
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            // Header
-            HStack {
-                Text("Por Asiento")
-                    .font(.title2.weight(.bold))
-                    .foregroundColor(.white)
-                Spacer()
-                Button {
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.82)) {
-                        vm.paymentStep = "split-bill-mode"
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                        Text("Regresar")
-                    }
-                    .font(.subheadline.weight(.medium))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 16)
-                    .frame(height: 42)
-                }
-                .buttonStyle(.flatCapsuleNeutral)
             }
             .padding(.horizontal, 24)
-            .padding(.top, 16)
-            .padding(.bottom, 4)
+            .padding(.vertical, 2)
+        }
+        .disabled(vm.confirmingOrder)
+    }
 
-            // Seat tabs
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(0..<vm.guestCount, id: \.self) { idx in
-                        let isSelected = vm.currentPersonIndex == idx
-                        let count = (vm.itemAssignments[idx] ?? [:]).values.reduce(0, +)
-                        Button {
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                                vm.currentPersonIndex = idx
-                            }
-                        } label: {
-                            VStack(spacing: 2) {
-                                Text("A\(idx + 1)")
-                                    .font(.subheadline.weight(.semibold))
-                                Text("\(count)")
-                                    .font(.caption2.weight(.medium))
-                                    .opacity(0.7)
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 11)
-                        }
-                        .modifier(FlatPill(isSelected: isSelected, color: .blue))
-                    }
-                }
-                .padding(.horizontal, 24)
-                .padding(.vertical, 8)
+    private func ticketCard(_ ticket: Int) -> some View {
+        let isActive = ticket == activeTicket
+        let units = vm.splitTicketUnits(ticket)
+        let color = Self.color(ticket)
+        return Button {
+            Haptics.tap()
+            withAnimation(.snappy) { vm.currentPersonIndex = ticket }
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Ticket \(ticket + 1)")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(isActive ? .white : color)
+                Text(vm.formatCurrency(vm.splitTicketTotal(ticket)))
+                    .font(.title3.weight(.bold))
+                    .monospacedDigit()
+                    .foregroundColor(.white)
+                    .contentTransition(.numericText())
+                Text(units == 0 ? "Vacío" : units == 1 ? "1 platillo" : "\(units) platillos")
+                    .font(.caption)
+                    .foregroundColor(.white.opacity(isActive ? 0.8 : 0.5))
             }
-
-            ScrollView(showsIndicators: false) {
-                VStack(spacing: 14) {
-                    let currentIdx = vm.currentPersonIndex
-                    let assigned = vm.itemAssignments[currentIdx] ?? [:]
-
-                    // Seat items card
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack {
-                            Text("Asiento \(currentIdx + 1)")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundColor(.white)
-                            Spacer()
-                            Text(vm.formatCurrency(seatTotal(currentIdx)))
-                                .font(.headline.weight(.bold))
-                                .foregroundColor(seatTotal(currentIdx) > 0 ? .blue : .gray)
-                        }
-
-                        if assigned.isEmpty {
-                            HStack {
-                                Image(systemName: "tray")
-                                    .foregroundColor(.gray.opacity(0.5))
-                                Text("Sin items asignados")
-                                    .font(.subheadline)
-                                    .foregroundColor(.gray)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.vertical, 12)
-                        } else {
-                            ForEach(assigned.keys.sorted(), id: \.self) { ci in
-                                if ci < vm.cart.count {
-                                    QuantityAssignRow(vm: vm, cartIndex: ci, personIndex: currentIdx, accentColor: .blue)
-                                }
-                            }
-                        }
-
-                        if !assigned.isEmpty {
-                            Button {
-                                Task { await vm.printSeatPreAccount(seatIndex: currentIdx) }
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "printer.fill")
-                                    Text("Imprimir Pre-cuenta A\(currentIdx + 1)")
-                                        .font(.subheadline.weight(.medium))
-                                }
-                                .foregroundStyle(.white)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 46)
-                            }
-                            .buttonStyle(.flatCapsuleNeutral)
-                        }
-                    }
-                    .padding(16)
-                    .modifier(FlatCard())
-
-                    // Centro — items con cantidad sin repartir
-                    if !centroItemsWithRemaining.isEmpty {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack(spacing: 6) {
-                                Image(systemName: "circle.grid.2x2.fill")
-                                    .foregroundColor(.orange)
-                                Text("Centro — sin asignar (\(centroItemsWithRemaining.count))")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundColor(.orange)
-                            }
-
-                            ForEach(centroItemsWithRemaining, id: \.self) { ci in
-                                CentroAssignRow(vm: vm, cartIndex: ci)
-                            }
-                        }
-                        .padding(16)
-                        .modifier(FlatCardTinted(color: .orange))
-                    }
-                }
-                .padding(.horizontal, 24)
-                .padding(.top, 8)
-                .padding(.bottom, 24)
-                .frame(maxWidth: 520)
-            }
-            .scrollEdgeEffectStyle(.soft, for: .top)
-
-            // Footer
-            VStack(spacing: 10) {
-                if !centroItemsWithRemaining.isEmpty {
-                    HStack(spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundColor(.orange)
-                        Text("\(centroItemsWithRemaining.count) producto\(centroItemsWithRemaining.count == 1 ? "" : "s") del centro sin asignar")
-                            .font(.caption)
-                            .foregroundColor(.orange)
-                    }
-                }
-
-                Button {
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.82)) {
-                        vm.paymentStep = "split-tickets-confirm"
-                    }
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "checkmark.circle.fill")
-                        Text("Continuar")
-                            .font(.headline.weight(.semibold))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 52)
-                }
-                .buttonStyle(.flatCapsule(.green))
-                .disabled(allAssignedCartIndices.isEmpty)
-            }
-            .padding(.horizontal, 24)
-            .padding(.vertical, 12)
+            .padding(.horizontal, 14)
+            .frame(width: 148, height: 92, alignment: .leading)
             .background(
-                LinearGradient(
-                    colors: [Color.clear, Color(white: 0.02).opacity(0.95)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(isActive ? color : Color.white.opacity(0.05))
             )
+            .contentShape(Rectangle())
         }
-    }
-}
-
-/// Fila de un item del centro sin repartir, con un menú para ir sumando
-/// unidades a cada asiento (soporta partir una línea con cantidad > 1).
-private struct CentroAssignRow: View {
-    @ObservedObject var vm: POSViewModel
-    let cartIndex: Int
-
-    private var item: CartItem { vm.cart[cartIndex] }
-    private var assignedTotal: Int {
-        vm.itemAssignments.values.reduce(0) { $0 + ($1[cartIndex] ?? 0) }
-    }
-    private var remaining: Int { max(0, item.quantity - assignedTotal) }
-
-    var body: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(item.productName)
-                    .font(.subheadline)
-                    .foregroundColor(.white)
-                Text("\(remaining) de \(item.quantity) por asignar")
-                    .font(.caption2)
-                    .foregroundColor(.gray)
-            }
-            Spacer()
-            Text(vm.formatCurrency(perUnitTotal(item) * Double(item.quantity)))
-                .font(.caption.weight(.semibold))
-                .foregroundColor(.gray)
-
-            Menu {
-                ForEach(0..<vm.guestCount, id: \.self) { seatIdx in
-                    Button("+1 a Asiento \(seatIdx + 1)") {
-                        let current = vm.itemAssignments[seatIdx]?[cartIndex] ?? 0
-                        vm.itemAssignments[seatIdx, default: [:]][cartIndex] = current + 1
-                    }
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "arrow.right.circle.fill")
-                    Text("Asignar")
-                }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(
-                    Capsule().fill(Color.orange.opacity(0.25))
-                        .overlay(Capsule().stroke(Color.orange.opacity(0.4)))
-                )
-            }
-        }
-        .padding(10)
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(Color.orange.opacity(0.06))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.orange.opacity(0.15)))
-        )
-    }
-}
-
-// MARK: - Split Assign View (Personalizado)
-
-struct SplitAssignView: View {
-    @ObservedObject var vm: POSViewModel
-
-    private var currentSeat: Int { vm.currentPersonIndex }
-
-    private var allAssignedCartIndices: Set<Int> {
-        Set(vm.itemAssignments.values.flatMap { $0.keys })
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 
-    private func seatTotal(_ idx: Int) -> Double {
-        (vm.itemAssignments[idx] ?? [:]).reduce(0.0) { sum, entry in
-            let (ci, qty) = entry
-            guard ci < vm.cart.count else { return sum }
-            return sum + perUnitTotal(vm.cart[ci]) * Double(qty)
-        }
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            // Header
-            HStack {
-                Text("Personalizado")
-                    .font(.title2.weight(.bold))
-                    .foregroundColor(.white)
-                Spacer()
-                Button {
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.82)) {
-                        vm.paymentStep = "split-bill-mode"
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                        Text("Regresar")
-                    }
-                    .font(.subheadline.weight(.medium))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 16)
-                    .frame(height: 42)
-                }
-                .buttonStyle(.flatCapsuleNeutral)
-            }
-            .padding(.horizontal, 24)
-            .padding(.top, 16)
-            .padding(.bottom, 4)
-
-            // Seat tabs
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(0..<vm.guestCount, id: \.self) { idx in
-                        let isSelected = vm.currentPersonIndex == idx
-                        let count = (vm.itemAssignments[idx] ?? [:]).values.reduce(0, +)
-                        Button {
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                                vm.currentPersonIndex = idx
-                            }
-                        } label: {
-                            VStack(spacing: 2) {
-                                Text("A\(idx + 1)")
-                                    .font(.subheadline.weight(.semibold))
-                                Text("\(count)")
-                                    .font(.caption2.weight(.medium))
-                                    .opacity(0.7)
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 11)
-                        }
-                        .modifier(FlatPill(isSelected: isSelected, color: .purple))
-                    }
-                }
-                .padding(.horizontal, 24)
-                .padding(.vertical, 8)
-            }
-
-            ScrollView(showsIndicators: false) {
-                VStack(spacing: 14) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack {
-                            Text("Asiento \(currentSeat + 1)")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundColor(.white)
-                            Spacer()
-                            let t = seatTotal(currentSeat)
-                            if t > 0 {
-                                Text(vm.formatCurrency(t))
-                                    .font(.headline.weight(.bold))
-                                    .foregroundColor(.purple)
-                            }
-                        }
-
-                        ForEach(Array(vm.cart.enumerated()), id: \.element.id) { cartIdx, _ in
-                            QuantityAssignRow(vm: vm, cartIndex: cartIdx, personIndex: currentSeat, accentColor: .purple)
-                        }
-
-                        let currentAssigned = vm.itemAssignments[currentSeat] ?? [:]
-                        if !currentAssigned.isEmpty {
-                            Button {
-                                Task { await vm.printSeatPreAccount(seatIndex: currentSeat) }
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "printer.fill")
-                                    Text("Imprimir Pre-cuenta A\(currentSeat + 1)")
-                                        .font(.subheadline.weight(.medium))
-                                }
-                                .foregroundStyle(.white)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 46)
-                            }
-                            .buttonStyle(.flatCapsuleNeutral)
-                        }
-                    }
-                    .padding(16)
-                    .modifier(FlatCard())
-                }
-                .padding(.horizontal, 24)
-                .padding(.top, 8)
-                .padding(.bottom, 24)
-                .frame(maxWidth: 520)
-            }
-            .scrollEdgeEffectStyle(.soft, for: .top)
-
-            // Footer
-            let totalAssigned = vm.itemAssignments.values.reduce(0) { $0 + $1.values.reduce(0, +) }
-            let totalUnits = vm.cart.reduce(0) { $0 + $1.quantity }
-            let unassigned = totalUnits - totalAssigned
-            VStack(spacing: 10) {
+    private var footer: some View {
+        let unassigned = vm.splitUnassignedUnits
+        let canCreate = vm.splitResultCount > 1
+        return VStack(spacing: 12) {
+            HStack(spacing: 8) {
                 if unassigned > 0 {
-                    HStack(spacing: 6) {
-                        Image(systemName: "info.circle")
-                            .font(.caption)
-                            .foregroundColor(.gray)
-                        Text("\(unassigned) unidad\(unassigned == 1 ? "" : "es") sin asignar")
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Sin asignar: \(unassigned == 1 ? "1 platillo" : "\(unassigned) platillos") · \(vm.formatCurrency(vm.splitUnassignedTotal))")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.orange)
+                        Text("Se queda en su propio ticket")
                             .font(.caption)
                             .foregroundColor(.gray)
                     }
+                } else {
+                    Label("Todo asignado", systemImage: "checkmark.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.green)
                 }
-
+                Spacer()
                 Button {
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.82)) {
-                        vm.paymentStep = "split-tickets-confirm"
-                    }
+                    Task { await vm.printSplitPreAccount(ticket: activeTicket) }
                 } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "arrow.right.circle.fill")
-                        Text("Continuar")
-                            .font(.headline.weight(.semibold))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 52)
+                    Label("Imprimir ticket \(activeTicket + 1)", systemImage: "printer.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 16)
+                        .frame(height: 44)
                 }
-                .buttonStyle(.flatCapsule(.purple))
-                .disabled(allAssignedCartIndices.isEmpty)
+                .buttonStyle(.flatCapsuleNeutral)
+                .disabled(vm.splitTicketUnits(activeTicket) == 0)
             }
-            .padding(.horizontal, 24)
-            .padding(.vertical, 12)
-            .background(
-                LinearGradient(
-                    colors: [Color.clear, Color(white: 0.02).opacity(0.95)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
+
+            Button {
+                Haptics.tap()
+                vm.handleCreateSplitTickets()
+            } label: {
+                Group {
+                    if vm.confirmingOrder {
+                        ProgressView().tint(.white)
+                    } else {
+                        Text(canCreate ? "Crear \(vm.splitResultCount) tickets" : "Reparte en al menos 2 tickets")
+                            .font(.headline.weight(.bold))
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 56)
+            }
+            .buttonStyle(.flatCapsule(.blue))
+            .disabled(!canCreate || vm.confirmingOrder)
         }
+        .padding(.horizontal, 24)
+        .padding(.top, 14)
+        .padding(.bottom, 20)
+        .overlay(alignment: .top) { Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1) }
+    }
+}
+
+private extension CartItem {
+    /// Estable entre recargas del carrito (el id local se regenera).
+    var splitRowId: String { itemId ?? id.uuidString }
+}
+
+// MARK: - Renglón
+
+private struct SplitItemCard: View {
+    @ObservedObject var vm: POSViewModel
+    let item: CartItem
+    let ticket: Int
+
+    private var color: Color { SplitBillView.color(ticket) }
+    private var assignedHere: Int { vm.splitAssigned(item, to: ticket) }
+
+    var body: some View {
+        let children = vm.packageChildren(of: item)
+        let isPackage = item.packageLabel != nil || !children.isEmpty
+        let isHere = assignedHere > 0
+
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: isHere ? "checkmark.circle.fill" : "circle")
+                    .font(.title2)
+                    .foregroundColor(isHere ? color : Color(white: 0.4))
+
+                VStack(alignment: .leading, spacing: 5) {
+                    if isPackage {
+                        Label(item.packageLabel ?? "Paquete", systemImage: "shippingbox.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.blue)
+                    }
+                    Text("\(item.quantity)× \(item.productName)")
+                        .font(.body.weight(.semibold))
+                        .foregroundColor(.white)
+                        .fixedSize(horizontal: false, vertical: true)
+                    detail(item)
+                    HStack(spacing: 6) {
+                        chip(item.seat == "C" ? "Centro" : "Asiento \(item.seat)", color: .gray)
+                        ForEach(0..<vm.splitTicketCount, id: \.self) { other in
+                            let quantity = vm.splitAssigned(item, to: other)
+                            if quantity > 0 {
+                                chip(item.quantity > 1 ? "Ticket \(other + 1) · \(quantity)" : "Ticket \(other + 1)", color: SplitBillView.color(other))
+                            }
+                        }
+                    }
+                }
+                Spacer(minLength: 8)
+
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(vm.formatCurrency(item.isGuest ? 0 : item.netTotal))
+                        .font(.body.weight(.bold))
+                        .monospacedDigit()
+                        .foregroundColor(.white)
+                    if item.isGuest {
+                        Text(item.isLoyaltyReward ? "Premio" : "Invitado")
+                            .font(.caption)
+                            .foregroundColor(.gray)
+                    } else if item.quantity > 1 {
+                        Text("\(vm.formatCurrency(vm.splitUnitTotal(item))) c/u")
+                            .font(.caption)
+                            .foregroundColor(.gray)
+                    }
+                }
+            }
+            .padding(14)
+
+            if !children.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(children.enumerated()), id: \.element.id) { position, child in
+                        if position > 0 { Rectangle().fill(Color.white.opacity(0.06)).frame(height: 1) }
+                        HStack(alignment: .top, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(child.quantity > 1 ? "\(child.quantity)× \(child.productName)" : child.productName)
+                                    .font(.subheadline)
+                                    .foregroundColor(.white)
+                                detail(child)
+                            }
+                            Spacer()
+                            Text("Incluido")
+                                .font(.caption)
+                                .foregroundColor(Color(white: 0.5))
+                        }
+                        .padding(.vertical, 9)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.black.opacity(0.3)))
+                .padding(.leading, 48)
+                .padding(.trailing, 14)
+                .padding(.bottom, 14)
+            }
+
+            if item.quantity > 1 { quantityRow }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(isHere ? color.opacity(0.14) : Color.white.opacity(0.045))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(isHere ? color : Color.white.opacity(0.1), lineWidth: isHere ? 1.5 : 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            Haptics.tap()
+            withAnimation(.snappy) { vm.toggleSplitItem(item) }
+        }
+        .disabled(vm.confirmingOrder)
+        .accessibilityAddTraits(isHere ? [.isButton, .isSelected] : .isButton)
+    }
+
+    /// Varias unidades: cuántas van en el ticket activo.
+    private var quantityRow: some View {
+        HStack(spacing: 10) {
+            Text("En ticket \(ticket + 1)")
+                .font(.subheadline)
+                .foregroundColor(.gray)
+            Spacer()
+            stepButton("minus", enabled: assignedHere > 0) { assignedHere - 1 }
+            Text("\(assignedHere) de \(item.quantity)")
+                .font(.subheadline.weight(.semibold))
+                .monospacedDigit()
+                .foregroundColor(.white)
+                .frame(minWidth: 54)
+            stepButton("plus", enabled: vm.splitRemaining(item) > 0) { assignedHere + 1 }
+        }
+        .padding(.leading, 48)
+        .padding(.trailing, 14)
+        .padding(.bottom, 12)
+    }
+
+    private func stepButton(_ icon: String, enabled: Bool, value: @escaping () -> Int) -> some View {
+        Button {
+            Haptics.tap()
+            withAnimation(.snappy) { vm.setSplitAssigned(item, to: ticket, quantity: value()) }
+        } label: {
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .bold))
+                .frame(width: 40, height: 40)
+        }
+        .buttonStyle(.flatCircleNeutral)
+        .disabled(!enabled)
+        .accessibilityLabel(icon == "plus" ? "Agregar uno al ticket" : "Quitar uno del ticket")
+    }
+
+    @ViewBuilder
+    private func detail(_ item: CartItem) -> some View {
+        let text = [item.modifierSummary, item.notes].filter { !$0.isEmpty }.joined(separator: " · ")
+        if !text.isEmpty {
+            Text(text)
+                .font(.caption)
+                .foregroundColor(Color(white: 0.6))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func chip(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.caption.weight(.semibold))
+            .foregroundColor(color == .gray ? Color(white: 0.65) : .white)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Capsule().fill(color == .gray ? Color.white.opacity(0.07) : color.opacity(0.55)))
     }
 }

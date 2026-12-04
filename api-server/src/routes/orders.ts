@@ -1670,6 +1670,15 @@ router.post("/orders/:id/pay-split", async (req, res) => {
   }
 });
 
+/**
+ * Cuántas unidades de un incluido acompañan a `take` de las `total` unidades de
+ * su platillo. Si la cantidad del incluido no es múltiplo (2 paquetes con el
+ * incluido en 1) ya es "por paquete" y se conserva.
+ */
+function splitChildQuantity(childQuantity: number, total: number, take: number): number {
+  return childQuantity % total === 0 ? (childQuantity / total) * take : childQuantity;
+}
+
 // POST /api/orders/:id/split-into-tickets
 // Divide una orden en N órdenes/tickets separados — cada uno se cobra después
 // con el flujo normal de pago de una sola orden (un solo método por ticket).
@@ -1697,11 +1706,29 @@ router.post("/orders/:id/split-into-tickets", async (req, res) => {
 
     const itemsById = new Map(order.items.filter((i) => !i.voided).map((i) => [i.id, i]));
 
+    // Los incluidos de un paquete no se asignan: SIEMPRE siguen a su platillo.
+    // Antes se quedaban solos en la orden original y salía un ticket de puros $0.
+    const childrenByParent = new Map<string, typeof order.items>();
+    for (const item of order.items) {
+      if (!item.parentItemId) continue;
+      childrenByParent.set(item.parentItemId, [...(childrenByParent.get(item.parentItemId) || []), item]);
+    }
+    const followsParent = (itemId: string) => {
+      const parentId = itemsById.get(itemId)?.parentItemId;
+      return !!parentId && itemsById.has(parentId);
+    };
+    const ticketGroups = groups
+      .map((group) => group.filter(({ orderItemId }) => !followsParent(orderItemId)))
+      .filter((group) => group.length > 0);
+    if (ticketGroups.length === 0) {
+      return res.status(400).json({ error: "Los incluidos de un paquete van con su platillo" });
+    }
+
     // Validar: cada item existe en esta orden, cantidades son enteros
     // positivos, y no se pide más de lo que hay.
     const requestedByItem = new Map<string, number>();
     const destinationsByItem = new Map<string, number>();
-    for (const group of groups) {
+    for (const group of ticketGroups) {
       for (const { orderItemId, quantity } of group) {
         if (!itemsById.has(orderItemId)) {
           return res.status(400).json({ error: `Item no encontrado en esta orden: ${orderItemId}` });
@@ -1723,139 +1750,172 @@ router.post("/orders/:id/split-into-tickets", async (req, res) => {
     }
 
     const splitGroupId = order.splitGroupId || order.id;
+    const cents = (value: string | null) => Math.round(parseFloat(value || "0") * 100);
 
-    // Cuánto se le quitó a cada item original vía clonado (no vía el camino
-    // barato de reasignar la fila completa) — se usa después para reducir la
-    // fila original que se queda en la orden padre.
-    const clonedSubtotalByItem = new Map<string, number>();
-    const clonedQuantityByItem = new Map<string, number>();
+    // Selecciones de flujo de lo que se va a clonar (reimpresión de comanda).
+    const selections = await db.query.orderItemSelections.findMany({
+      where: inArray(schema.orderItemSelections.orderItemId, order.items.map((i) => i.id)),
+    });
 
-    const tickets: any[] = [];
+    // Lo que queda por repartir de cada renglón que se parte; el último pedazo
+    // se lleva el residuo para que cuadre centavo a centavo.
+    const remainingByItem = new Map<string, { quantity: number; subtotal: number; promo: number }>();
 
-    for (const group of groups) {
-      if (group.length === 0) continue;
+    const orderRows: any[] = [];
+    const itemStatements: any[] = [];
+    const movedItemIds = new Set<string>();
 
-      const [newOrder] = await db
-        .insert(schema.orders)
-        .values({
-          tableId: order.tableId,
-          customerName: order.customerName,
-          cashRegisterId: order.cashRegisterId,
-          userId: order.userId,
-          guestCount: 1,
-          status: order.status,
-          paymentStatus: "pending",
-          subtotal: "0",
-          total: "0",
-          tip: "0",
-          source: order.source,
-          splitGroupId,
-        })
-        .returning();
-
+    for (const group of ticketGroups) {
+      const ticketId = randomUUID();
       let ticketSubtotal = 0;
 
       for (const { orderItemId, quantity } of group) {
         const item = itemsById.get(orderItemId)!;
-        const isWholeItemSingleDestination =
-          destinationsByItem.get(orderItemId) === 1 && quantity === item.quantity;
+        const children = childrenByParent.get(orderItemId) || [];
 
-        if (isWholeItemSingleDestination) {
-          // Camino barato: se mueve toda la fila a un solo ticket — sin
-          // clonar, conserva el mismo id.
-          await db
-            .update(schema.orderItems)
-            .set({ orderId: newOrder.id })
-            .where(eq(schema.orderItems.id, orderItemId));
-          ticketSubtotal += parseFloat(item.subtotal);
-        } else {
-          // Se reparte entre varios tickets y/o se queda una parte en el
-          // padre: clonar una fila nueva con la cantidad pedida, subtotal
-          // proporcional al original (para no arrastrar error de redondeo
-          // entre los distintos pedazos).
-          const perUnitSubtotal = parseFloat(item.subtotal) / item.quantity;
-          const cloneSubtotal = Math.round(perUnitSubtotal * quantity * 100) / 100;
-          await db.insert(schema.orderItems).values({
-            orderId: newOrder.id,
-            productId: item.productId,
-            productName: item.productName,
+        if (destinationsByItem.get(orderItemId) === 1 && quantity === item.quantity) {
+          // Todo el renglón a un solo ticket: se mueve (conserva su id) con sus incluidos.
+          const ids = [item.id, ...children.map((c) => c.id)];
+          ids.forEach((itemId) => movedItemIds.add(itemId));
+          itemStatements.push(
+            db.update(schema.orderItems).set({ orderId: ticketId }).where(inArray(schema.orderItems.id, ids))
+          );
+          ticketSubtotal += cents(item.subtotal);
+          continue;
+        }
+
+        // Se reparte: se clona la parte pedida, con sus incluidos y selecciones.
+        const left = remainingByItem.get(orderItemId) || {
+          quantity: item.quantity,
+          subtotal: cents(item.subtotal),
+          promo: cents(item.promotionDiscount),
+        };
+        const isLast = quantity === left.quantity;
+        const subtotal = isLast ? left.subtotal : Math.round((left.subtotal * quantity) / left.quantity);
+        const promo = isLast ? left.promo : Math.round((left.promo * quantity) / left.quantity);
+        remainingByItem.set(orderItemId, {
+          quantity: left.quantity - quantity,
+          subtotal: left.subtotal - subtotal,
+          promo: left.promo - promo,
+        });
+        ticketSubtotal += subtotal;
+
+        const cloneIds = new Map<string, string>([[item.id, randomUUID()]]);
+        children.forEach((child) => cloneIds.set(child.id, randomUUID()));
+        itemStatements.push(
+          db.insert(schema.orderItems).values({
+            ...item,
+            id: cloneIds.get(item.id)!,
+            orderId: ticketId,
+            parentItemId: null,
             quantity,
-            unitPrice: item.unitPrice,
-            subtotal: cloneSubtotal.toString(),
-            notes: item.notes,
-            frostingId: item.frostingId,
-            frostingName: item.frostingName,
-            dryToppingId: item.dryToppingId,
-            dryToppingName: item.dryToppingName,
-            extraId: item.extraId,
-            extraName: item.extraName,
-            customModifiers: item.customModifiers,
-            seat: item.seat,
-            course: item.course,
-            deliveredToTable: item.deliveredToTable,
-            isGuest: item.isGuest,
-            loyaltyReward: item.loyaltyReward,
-            promotionId: item.promotionId,
-            promotionName: item.promotionName,
-            originalPrice: item.originalPrice,
-            promotionDiscount: item.promotionDiscount,
-          });
-          ticketSubtotal += cloneSubtotal;
-          clonedSubtotalByItem.set(orderItemId, (clonedSubtotalByItem.get(orderItemId) || 0) + cloneSubtotal);
-          clonedQuantityByItem.set(orderItemId, (clonedQuantityByItem.get(orderItemId) || 0) + quantity);
+            subtotal: (subtotal / 100).toFixed(2),
+            promotionDiscount: item.promotionDiscount === null ? null : (promo / 100).toFixed(2),
+          })
+        );
+        if (children.length > 0) {
+          itemStatements.push(
+            db.insert(schema.orderItems).values(
+              children.map((child) => ({
+                ...child,
+                id: cloneIds.get(child.id)!,
+                orderId: ticketId,
+                parentItemId: cloneIds.get(item.id)!,
+                quantity: splitChildQuantity(child.quantity, item.quantity, quantity),
+              }))
+            )
+          );
+        }
+        const clonedSelections = selections
+          .filter((selection) => cloneIds.has(selection.orderItemId))
+          .map((selection) => ({
+            ...selection,
+            id: randomUUID(),
+            orderItemId: cloneIds.get(selection.orderItemId)!,
+            childItemId: selection.childItemId ? cloneIds.get(selection.childItemId) ?? null : null,
+          }));
+        if (clonedSelections.length > 0) {
+          itemStatements.push(db.insert(schema.orderItemSelections).values(clonedSelections));
         }
       }
 
-      await db
-        .update(schema.orders)
-        .set({ subtotal: ticketSubtotal.toFixed(2), total: ticketSubtotal.toFixed(2) })
-        .where(eq(schema.orders.id, newOrder.id));
-
-      const completeTicket = await db.query.orders.findFirst({
-        where: eq(schema.orders.id, newOrder.id),
-        with: { items: true },
+      orderRows.push({
+        id: ticketId,
+        tableId: order.tableId,
+        customerName: order.customerName,
+        cashRegisterId: order.cashRegisterId,
+        userId: order.userId,
+        guestCount: 1,
+        status: order.status,
+        paymentStatus: "pending",
+        subtotal: (ticketSubtotal / 100).toFixed(2),
+        total: (ticketSubtotal / 100).toFixed(2),
+        tip: "0",
+        source: order.source,
+        isPractice: order.isPractice,
+        // El premio en % era sobre toda la cuenta: cada ticket lo conserva. La
+        // tarjeta NO se copia, o cada ticket sumaría su propio sello.
+        loyaltyDiscountPct: order.loyaltyDiscountPct,
+        splitGroupId,
       });
-      tickets.push(completeTicket);
-      emitOrderNew(completeTicket);
     }
 
-    // Reducir (o borrar si se consumió por completo) las filas originales que
-    // se repartieron por clonado. Resta directa contra el subtotal original
-    // — no recálculo por precio unitario — para que cuadre exacto centavo a
-    // centavo contra lo que se les dio a los clones.
-    for (const [itemId, clonedQty] of clonedQuantityByItem) {
+    // Lo que sobró de los renglones partidos se queda en la orden original.
+    for (const [itemId, left] of remainingByItem) {
       const item = itemsById.get(itemId)!;
-      const remainingQty = item.quantity - clonedQty;
-      if (remainingQty <= 0) {
-        await db.delete(schema.orderItems).where(eq(schema.orderItems.id, itemId));
-      } else {
-        const clonedSubtotal = clonedSubtotalByItem.get(itemId) || 0;
-        const remainingSubtotal = Math.max(0, parseFloat(item.subtotal) - clonedSubtotal);
-        await db
+      if (left.quantity <= 0) {
+        // Los incluidos y selecciones se van en cascada.
+        itemStatements.push(db.delete(schema.orderItems).where(eq(schema.orderItems.id, itemId)));
+        continue;
+      }
+      itemStatements.push(
+        db
           .update(schema.orderItems)
-          .set({ quantity: remainingQty, subtotal: remainingSubtotal.toFixed(2) })
-          .where(eq(schema.orderItems.id, itemId));
+          .set({
+            quantity: left.quantity,
+            subtotal: (left.subtotal / 100).toFixed(2),
+            promotionDiscount: item.promotionDiscount === null ? null : (left.promo / 100).toFixed(2),
+          })
+          .where(eq(schema.orderItems.id, itemId))
+      );
+      for (const child of childrenByParent.get(itemId) || []) {
+        itemStatements.push(
+          db
+            .update(schema.orderItems)
+            .set({ quantity: splitChildQuantity(child.quantity, item.quantity, left.quantity) })
+            .where(eq(schema.orderItems.id, child.id))
+        );
       }
     }
 
-    // Recalcular la orden padre desde sus items restantes (fuente de verdad),
-    // en vez de arrastrar aritmética incremental.
-    const parentRemainingItems = await db.query.orderItems.findMany({
-      where: and(eq(schema.orderItems.orderId, id), eq(schema.orderItems.voided, false)),
-    });
-    const parentRemainingSubtotal = parentRemainingItems.reduce((s, i) => s + parseFloat(i.subtotal), 0);
-
+    const staying = order.items.filter(
+      (i) => !i.voided && !movedItemIds.has(i.id) && (remainingByItem.get(i.id)?.quantity ?? 1) > 0
+    );
+    const parentIsEmpty = !staying.some((i) => !followsParent(i.id));
+    const parentSubtotal = staying.reduce(
+      (sum, i) => sum + (remainingByItem.get(i.id)?.subtotal ?? cents(i.subtotal)),
+      0
+    );
     const parentUpdates: any = {
-      subtotal: parentRemainingSubtotal.toFixed(2),
-      total: parentRemainingSubtotal.toFixed(2),
+      subtotal: (parentSubtotal / 100).toFixed(2),
+      total: (parentSubtotal / 100).toFixed(2),
       updatedAt: new Date(),
+      ...(parentIsEmpty ? { status: "cancelled" } : { splitGroupId }),
     };
-    if (parentRemainingItems.length === 0) {
-      parentUpdates.status = "cancelled";
-    } else {
-      parentUpdates.splitGroupId = splitGroupId;
-    }
-    await db.update(schema.orders).set(parentUpdates).where(eq(schema.orders.id, id));
+
+    // Un solo batch (transacción): nunca queda una cuenta a medio dividir.
+    await db.batch([
+      db.insert(schema.orders).values(orderRows),
+      ...itemStatements,
+      db.update(schema.orders).set(parentUpdates).where(eq(schema.orders.id, id)),
+    ] as any);
+
+    const tickets = await db.query.orders.findMany({
+      where: inArray(schema.orders.id, orderRows.map((row) => row.id)),
+      with: { items: true },
+      orderBy: schema.orders.orderNumber,
+    });
+    tickets.forEach((ticket) => emitOrderNew(ticket));
 
     const completeParent = await db.query.orders.findFirst({
       where: eq(schema.orders.id, id),

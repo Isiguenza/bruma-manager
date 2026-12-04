@@ -250,8 +250,33 @@ struct ComandasOrderTakingView: View {
     }
     // MARK: - Browse
 
+    /// Mesa con la cuenta dividida: a qué ticket se le está agregando.
+    private func ticketsBar(_ tickets: [Order]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(tickets) { ticket in
+                    Button {
+                        Haptics.tap()
+                        vm.selectSplitTicket(ticket)
+                    } label: {
+                        Text("Ticket #\(String(ticket.orderNumber))")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 14)
+                            .frame(height: 44)
+                            .modifier(FlatPill(isSelected: vm.currentOrderId == ticket.id, color: .blue))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+        .disabled(!vm.canSwitchTicket)
+    }
+
     private var browseContent: some View {
         VStack(spacing: 10) {
+            if let tickets = vm.tableTickets { ticketsBar(tickets) }
             seatCourseBar
 
             HStack(spacing: 8) {

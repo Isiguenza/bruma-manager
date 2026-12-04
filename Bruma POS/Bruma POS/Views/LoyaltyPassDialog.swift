@@ -16,7 +16,7 @@ struct LoyaltyPassDialog: View {
                     Text("Pase de lealtad")
                         .font(.title2.bold())
                         .foregroundColor(.white)
-                    Text(vm.loyaltyCard == nil ? "Escanea el pase del cliente" : "Ligado a esta cuenta · los sellos se suman al cobrar")
+                    Text(vm.loyaltyCard == nil ? "Escanea el pase del cliente" : "Ligado a esta cuenta · suma 1 sello al cobrar")
                         .font(.subheadline)
                         .foregroundColor(.gray)
                 }
@@ -160,6 +160,8 @@ struct LoyaltyPassDialog: View {
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Color.loyaltyGold.opacity(0.35), lineWidth: 1))
 
+            addStampsRow
+
             rewardOptions(card: card, redeemable: redeemable, missing: perReward - current)
 
             HStack(spacing: 10) {
@@ -187,6 +189,61 @@ struct LoyaltyPassDialog: View {
                 .buttonStyle(.flatCapsuleNeutral)
             }
         }
+    }
+
+    // MARK: - Agregar sellos a mano
+
+    private var addStampsRow: some View {
+        let count = vm.loyaltyStampsToAdd
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Button { vm.loyaltyStampsToAdd = max(1, count - 1) } label: {
+                    Image(systemName: "minus")
+                        .font(.system(size: 15, weight: .bold))
+                        .frame(width: 44, height: 44)
+                }
+                .buttonStyle(.flatCircleNeutral)
+                .disabled(count <= 1)
+                .accessibilityLabel("Menos sellos")
+
+                Text("\(count)")
+                    .font(.title3.bold())
+                    .monospacedDigit()
+                    .foregroundColor(.white)
+                    .frame(minWidth: 28)
+
+                Button { vm.loyaltyStampsToAdd = min(10, count + 1) } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 15, weight: .bold))
+                        .frame(width: 44, height: 44)
+                }
+                .buttonStyle(.flatCircleNeutral)
+                .disabled(count >= 10)
+                .accessibilityLabel("Más sellos")
+
+                Button {
+                    Haptics.tap()
+                    vm.addLoyaltyStamps()
+                } label: {
+                    Group {
+                        if vm.loadingCard {
+                            ProgressView().tint(.black)
+                        } else {
+                            Label(count == 1 ? "Agregar sello" : "Agregar \(count) sellos", systemImage: "star.fill")
+                                .font(.subheadline.weight(.bold))
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 44)
+                }
+                .buttonStyle(.flatCapsule(Color.loyaltyGold, foreground: .black))
+                .disabled(vm.loadingCard)
+            }
+            Text("Se suman en este momento, aparte del sello que se da al cobrar.")
+                .font(.caption)
+                .foregroundColor(.gray)
+        }
+        .onAppear { vm.loyaltyStampsToAdd = 1 }
     }
 
     // MARK: - Canjear: platillo gratis o % de descuento

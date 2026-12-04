@@ -8,6 +8,7 @@ private enum PaymentSheetKind: Identifiable, Equatable {
 struct PaymentView: View {
     @ObservedObject var vm: POSViewModel
     @State private var activeSheet: PaymentSheetKind?
+    @State private var slideAttempt = 0
 
     var body: some View {
         ZStack {
@@ -27,18 +28,9 @@ struct PaymentView: View {
                 case "done":
                     paymentDone
                         .transition(.asymmetric(insertion: .opacity.combined(with: .scale(scale: 0.95)), removal: .opacity))
-                case "split-bill-mode":
-                    SplitBillModeView(vm: vm)
-                        .transition(.asymmetric(insertion: .opacity.combined(with: .move(edge: .trailing)), removal: .opacity.combined(with: .move(edge: .leading))))
                 case "split-assign":
-                    SplitAssignView(vm: vm)
+                    SplitBillView(vm: vm)
                         .transition(.asymmetric(insertion: .opacity.combined(with: .move(edge: .trailing)), removal: .opacity.combined(with: .move(edge: .leading))))
-                case "split-seat-assign":
-                    SplitSeatView(vm: vm)
-                        .transition(.asymmetric(insertion: .opacity.combined(with: .move(edge: .trailing)), removal: .opacity.combined(with: .move(edge: .leading))))
-                case "split-tickets-confirm":
-                    splitTicketsConfirmView
-                        .transition(.asymmetric(insertion: .opacity.combined(with: .scale(scale: 0.95)), removal: .opacity))
                 default:
                     mainPaymentView
                         .transition(.opacity)
@@ -172,12 +164,11 @@ struct PaymentView: View {
         .padding(.bottom, 8)
     }
 
-    /// Botones secundarios del header ("Pago Completo", Descuento, Cajón,
-    /// Minimizar, Cerrar) — siempre colapsados en bolita (solo íconos), sin
-    /// variante de texto expandido.
+    /// Botones secundarios del header: Dividir lleva texto; Descuento, Cajón,
+    /// Minimizar y Cerrar van en bolita.
     private var headerActions: some View {
         HStack(spacing: 8) {
-            moreOptionsMenuCompact
+            if vm.canSplitBill { splitBillButton }
             if !vm.availableDiscounts.isEmpty {
                 discountCircleButton
             }
@@ -238,26 +229,19 @@ struct PaymentView: View {
         }
     }
 
-    /// Icono-only: menú de "Pago Completo" / dividir en tickets.
-    private var moreOptionsMenuCompact: some View {
-        Menu {
-            if vm.guestCount > 1 {
-                Button {
-                    vm.currentPersonIndex = 0
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.82)) {
-                        vm.paymentStep = "split-bill-mode"
-                    }
-                } label: {
-                    Label("Dividir en Tickets", systemImage: "person.2.fill")
-                }
+    private var splitBillButton: some View {
+        Button {
+            Haptics.tap()
+            withAnimation(.spring(response: 0.4, dampingFraction: 0.82)) {
+                vm.beginSplitBill()
             }
         } label: {
-            Image(systemName: "creditcard.and.numbers")
-                .font(.system(size: 15, weight: .bold))
-                .foregroundStyle(.white)
-                .frame(width: 48, height: 48)
-                .modifier(FlatCircle())
+            Label("Dividir", systemImage: "square.split.2x1.fill")
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 18)
+                .frame(height: 48)
         }
+        .buttonStyle(.flatCapsuleNeutral)
     }
 
     // MARK: - Hero total + método
@@ -590,12 +574,22 @@ struct PaymentView: View {
                         vm.handlePayTerminal()
                     }
                     try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    while vm.processing && !vm.paymentCompleted {
+                        try? await Task.sleep(nanoseconds: 100_000_000)
+                    }
                     activeSheet = nil
+                    // Falló el cobro, o ya se pasó a otro ticket: no es "Pago Completado".
+                    guard vm.paymentCompleted else {
+                        slideAttempt += 1
+                        return
+                    }
                     withAnimation(.easeInOut(duration: 0.3)) {
                         vm.paymentStep = "done"
                     }
                 }
             }
+            // Id nuevo = control en su posición inicial para reintentar.
+            .id(slideAttempt)
             .disabled(vm.processing)
             .padding(.top, 4)
         }
@@ -792,99 +786,6 @@ struct PaymentView: View {
         .buttonStyle(.flatCapsuleNeutral)
     }
 
-    // MARK: - Split Tickets Confirm
-
-    /// Vista previa de los tickets a crear a partir de vm.itemAssignments —
-    /// al confirmar, cada asiento con items se vuelve una orden nueva
-    /// independiente que se cobra después con el flujo normal de pago.
-    private var splitTicketsConfirmView: some View {
-        let ticketSeats = (0..<vm.guestCount).filter { !(vm.itemAssignments[$0] ?? [:]).isEmpty }
-
-        func seatTotal(_ idx: Int) -> Double {
-            (vm.itemAssignments[idx] ?? [:]).reduce(0.0) { sum, entry in
-                let (ci, qty) = entry
-                guard ci < vm.cart.count else { return sum }
-                let item = vm.cart[ci]
-                guard item.quantity > 0 else { return sum }
-                let lineTotal = (item.originalPrice ?? item.unitPrice) * Double(item.quantity) - (item.promotionDiscount ?? 0)
-                return sum + (lineTotal / Double(item.quantity)) * Double(qty)
-            }
-        }
-
-        return VStack(spacing: 0) {
-            // Header
-            HStack {
-                Text("Confirmar Tickets")
-                    .font(.title2.weight(.bold))
-                    .foregroundColor(.white)
-                Spacer()
-                Button {
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.82)) {
-                        vm.paymentStep = vm.splitBillType == "by-seat" ? "split-seat-assign" : "split-assign"
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                        Text("Editar")
-                    }
-                    .font(.subheadline.weight(.medium))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                }
-                .buttonStyle(.flatCapsuleNeutral)
-            }
-            .padding(.horizontal, 24)
-            .padding(.top, 24)
-            .padding(.bottom, 16)
-
-            ScrollView(showsIndicators: false) {
-                VStack(spacing: 14) {
-                    Text("Se crearán \(ticketSeats.count) ticket\(ticketSeats.count == 1 ? "" : "s") separado\(ticketSeats.count == 1 ? "" : "s"). Cada uno se cobra por su cuenta, con el método de pago que elijas.")
-                        .font(.caption)
-                        .foregroundColor(.gray)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                    ForEach(ticketSeats, id: \.self) { idx in
-                        let items = vm.itemAssignments[idx] ?? [:]
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text("Ticket · Asiento \(idx + 1)")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundColor(.white)
-                                Spacer()
-                                Text(vm.formatCurrency(seatTotal(idx)))
-                                    .font(.headline.weight(.bold))
-                                    .foregroundColor(.green)
-                            }
-                            ForEach(items.keys.sorted(), id: \.self) { ci in
-                                if ci < vm.cart.count {
-                                    HStack {
-                                        Text("\(items[ci] ?? 0)x \(vm.cart[ci].productName)")
-                                            .font(.caption)
-                                            .foregroundColor(.gray)
-                                        Spacer()
-                                    }
-                                }
-                            }
-                        }
-                        .padding(14)
-                        .modifier(FlatCard())
-                    }
-
-                    // Slide to confirm
-                    SlideToConfirmView {
-                        vm.handleCreateSplitTickets()
-                    }
-                    .disabled(vm.confirmingOrder || ticketSeats.isEmpty)
-                    .padding(.top, 8)
-                    .padding(.bottom, 24)
-                }
-                .padding(.horizontal, 24)
-            }
-            .scrollEdgeEffectStyle(.soft, for: .top)
-        }
-    }
-
     // MARK: - Done
 
     private var paymentDone: some View {
@@ -925,7 +826,7 @@ struct PaymentView: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.right.circle.fill")
-                    Text("Finalizar")
+                    Text(vm.tableTickets == nil ? "Finalizar" : "Siguiente ticket")
                         .font(.headline.weight(.semibold))
                 }
                 .frame(maxWidth: .infinity)

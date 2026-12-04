@@ -54,7 +54,11 @@ class POSViewModel: ObservableObject {
     
     // MARK: - Tables
     @Published var tables: [Table] = []
-    @Published var selectedTable: Table?
+    @Published var selectedTable: Table? {
+        // Los tickets son de UNA mesa: sin esto la barra de la mesa anterior
+        // seguía visible al abrir otra.
+        didSet { if oldValue?.id != selectedTable?.id { clearTableTickets() } }
+    }
     @Published var tablesWithReadyItems: Set<String> = []
     @Published var tableFilter: TableFilter = .all
     @Published var pendingReservationsCount: Int = 0
@@ -196,7 +200,9 @@ class POSViewModel: ObservableObject {
     // Tickets separados de la mesa actual (de "dividir en tickets separados")
     // — cuando no es nil, la mesa tiene varias órdenes que se cobran cada
     // una por su cuenta, en vez de un solo carrito fusionado.
-    @Published var tableTickets: [Order]? = nil
+    @Published private(set) var tableTickets: [Order]? = nil
+    /// Lo capturado y sin enviar de cada ticket, para no perderlo al cambiar entre ellos.
+    private var unsentByTicket: [String: [CartItem]] = [:]
     // Datos de contacto/entrega del pedido actual (para llevar / web / delivery)
     @Published var currentOrderPhone: String?
     @Published var currentOrderAddress: String?
@@ -300,7 +306,9 @@ class POSViewModel: ObservableObject {
 
     /// Parquea el cobro en efectivo en progreso de la mesa actual (si aplica).
     func parkCurrentPaymentIfNeeded() {
+        // El cobro se parquea por MESA: con tickets se reabriría sobre otro ticket.
         guard showingPayment,
+              tableTickets == nil,
               paymentMethod == "cash",
               !paymentCompleted,
               let table = selectedTable,
@@ -380,8 +388,6 @@ class POSViewModel: ObservableObject {
         processing = false
         paymentCompleted = false
         confirmingOrder = false
-        splitBillMode = false
-        splitBillType = "by-seat"
         itemAssignments = [:]
         currentPersonIndex = 0
         activeNumericField = nil
@@ -425,11 +431,11 @@ class POSViewModel: ObservableObject {
     }
     
     // MARK: - Split Bill (dividir en tickets separados)
-    @Published var splitBillMode = false
-    @Published var splitBillType: String = "by-seat" // "by-seat" | "custom"
-    // asiento -> [índice de carrito: cantidad asignada] — soporta partir una
-    // misma línea (cantidad > 1) entre varios tickets.
-    @Published var itemAssignments: [Int: [Int: Int]] = [:]
+    // ticket -> [splitKey del renglón: cantidad asignada] — soporta partir una
+    // misma línea (cantidad > 1) entre varios tickets. La llave es el id del
+    // SERVIDOR: el índice y el id local cambian con cada order:updated.
+    @Published var itemAssignments: [Int: [String: Int]] = [:]
+    @Published var splitTicketCount = 2
     @Published var currentPersonIndex = 0
     
     // MARK: - Promotions & Discounts
@@ -1415,6 +1421,12 @@ class POSViewModel: ObservableObject {
             // trajimos ya no refleja lo que hay en el carrito.
             guard !isSyncingCartToServer, selectedTable?.id == table.id else { return }
 
+            // Con tickets separados nunca se fusiona la mesa en un solo carrito.
+            if tableTickets != nil || Self.hasSplitTickets(activeOrders) {
+                syncTableTickets(activeOrders)
+                return
+            }
+
             if let mainOrder = activeOrders.first {
                 currentOrderId = mainOrder.id
                 currentOrderNumber = mainOrder.orderNumber
@@ -1453,7 +1465,8 @@ class POSViewModel: ObservableObject {
         // es nuestro propio eco a medio camino — ver `isSyncingCartToServer`.
         if let selected = selectedTable, selected.id == tableId, !isSyncingCartToServer {
             let decoded = decodeOrderPayload(dict)
-            if let decoded, decoded.items != nil,
+            let belongsToSplit = tableTickets != nil || decoded?.splitGroupId != nil || status == "cancelled"
+            if let decoded, decoded.items != nil, !belongsToSplit,
                (currentOrderId == nil || currentOrderId == decoded.id) {
                 applyDecodedOrderToCart(decoded)
             } else {
@@ -1961,6 +1974,7 @@ class POSViewModel: ObservableObject {
         parkCurrentPaymentIfNeeded()
         // Reset payment state for new table/order
         resetPaymentState()
+        clearTableTickets()
         selectedEmployee = nil
         isEmployeeOrder = false
         isHomeDelivery = false
@@ -1994,15 +2008,10 @@ class POSViewModel: ObservableObject {
 
                     // Mesa con tickets divididos ("dividir en tickets separados") —
                     // se muestran por separado, no se fusionan en un solo carrito.
-                    if activeOrders.count > 1, activeOrders.contains(where: { $0.splitGroupId != nil }) {
-                        tableTickets = activeOrders.sorted { $0.orderNumber < $1.orderNumber }
-                        currentOrderId = nil
-                        currentOrderNumber = nil
-                        cart = []
-                        guestCount = table.guestCount ?? 1
+                    if Self.hasSplitTickets(activeOrders) {
+                        syncTableTickets(activeOrders)
                         print("🎟️ Mesa con \(activeOrders.count) tickets separados")
                     } else if let mainOrder = activeOrders.first {
-                        tableTickets = nil
                         currentOrderId = mainOrder.id
                         currentOrderNumber = mainOrder.orderNumber
                         print("🎯 currentOrderId establecido: \(mainOrder.id)")
@@ -2029,7 +2038,6 @@ class POSViewModel: ObservableObject {
                         guestCount = mainOrder.guestCount ?? 1
                         print("🛒 Cart final: \(cart.count) items, guestCount: \(guestCount)")
                     } else {
-                        tableTickets = nil
                         print("⚠️ No hay órdenes activas para esta mesa")
                     }
                 } catch {
@@ -2066,23 +2074,92 @@ class POSViewModel: ObservableObject {
         }
     }
 
+    // MARK: - Tickets separados de la mesa
+
+    static func hasSplitTickets(_ orders: [Order]) -> Bool {
+        orders.count > 1 && orders.contains { $0.splitGroupId != nil }
+    }
+
+    private func clearTableTickets() {
+        if tableTickets != nil { tableTickets = nil }
+        unsentByTicket = [:]
+    }
+
+    /// Cambiar de ticket a media operación mandaría o cobraría lo del otro.
+    var canSwitchTicket: Bool {
+        !submitting && !isSyncingCartToServer && !confirmingOrder && (!processing || paymentCompleted)
+    }
+
     /// Elige un ticket de `tableTickets` para verlo/cobrarlo — cada ticket se
     /// cobra con el flujo normal de pago de una sola orden.
     func selectSplitTicket(_ order: Order) {
+        guard canSwitchTicket, order.id != currentOrderId else { return }
+        if paymentCompleted {
+            // Tocó otro ticket desde "Pago completado": el cobrado ya salió.
+            removePaidTicket()
+        } else if let current = currentOrderId {
+            unsentByTicket[current] = cart.filter { !$0.sentToKitchen && $0.itemId == nil }
+        }
+        openTicket(order)
+        Task { await refreshOrderFromSocket() }
+    }
+
+    private func removePaidTicket() {
+        guard let paidId = currentOrderId else { return }
+        tableTickets?.removeAll { $0.id == paidId }
+        unsentByTicket[paidId] = nil
+    }
+
+    private func openTicket(_ order: Order) {
+        cancelItemComposition()
+        resetCartAdminState()
+        resetPaymentState()
+        selectedDiscount = nil
+        loyaltyCard = nil
+        guestItemsSelection = []
         currentOrderId = order.id
+        loadTicketCart(order, unsent: unsentByTicket.removeValue(forKey: order.id) ?? [])
+        // Lo que se agregue va al asiento del ticket, no al del ticket anterior.
+        activeSeat = cart.first { $0.seat != "C" }?.seat ?? "C"
+    }
+
+    private func loadTicketCart(_ order: Order, unsent: [CartItem]) {
         currentOrderNumber = order.orderNumber
         currentOrderPaymentStatus = order.paymentStatus
-        cart = Self.cartOrdered(order.items ?? [])
+        let items = Self.cartOrdered(order.items ?? [])
             .filter { !($0.voided ?? false) }
             .map { item -> CartItem in
                 var cartItem = CartItem.fromOrderItem(item, orderId: order.id)
                 cartItem.orderStatus = order.status
                 return cartItem
             }
+        cart = items + unsent
+        // Un ticket nace con guestCount 1, pero sus platillos conservan su asiento.
+        let highestSeat = cart.compactMap { Int($0.seat.dropFirst()) }.max() ?? 1
+        guestCount = max(order.guestCount ?? 1, selectedTable?.guestCount ?? 1, highestSeat)
         applyPromotions()
-        guestCount = order.guestCount ?? 1
     }
-    
+
+    /// Pone al día la barra de tickets y el ticket abierto con lo que dice el
+    /// servidor, conservando lo que aún no se envía.
+    private func syncTableTickets(_ activeOrders: [Order]) {
+        // Mientras se cobra (o en "Pago completado") el carrito es el del cobro.
+        guard !processing, !paymentCompleted else { return }
+        let tickets = activeOrders.sorted { $0.orderNumber < $1.orderNumber }
+        guard let first = tickets.first else {
+            // Otro dispositivo cobró el último ticket.
+            leaveTableAfterPayment()
+            return
+        }
+        // Con uno solo ya es una cuenta normal.
+        tableTickets = tickets.count > 1 ? tickets : nil
+        if let open = tickets.first(where: { $0.id == currentOrderId }) {
+            loadTicketCart(open, unsent: cart.filter { !$0.sentToKitchen && $0.itemId == nil })
+        } else {
+            openTicket(first)
+        }
+    }
+
     func confirmInitialGuestCount() {
         print("✅ confirmInitialGuestCount: guestCount=\(tempGuestCount), selectedTable=\(selectedTable?.id ?? "nil")")
         guestCount = tempGuestCount
@@ -3624,6 +3701,10 @@ class POSViewModel: ObservableObject {
                         !item.sentToKitchen && (course == nil || item.course == course)
                     }
                     
+                    if let index = tableTickets?.firstIndex(where: { $0.id == orderId }) {
+                        tableTickets?[index] = updated
+                    }
+
                     await printComanda(items: unsentItems, orderId: orderId)
                 } else {
                     // Create new order
@@ -3940,19 +4021,11 @@ class POSViewModel: ObservableObject {
                         !item.sentToKitchen && item.itemId == nil
                     }
                     
-                    if !itemAssignments.isEmpty {
-                        paymentStep = "split-assign"
-                    } else {
-                        paymentStep = "payment"
-                    }
+                    paymentStep = "payment"
                     showingPayment = true
                 }
             } else {
-                if !itemAssignments.isEmpty {
-                    paymentStep = "split-assign"
-                } else {
-                    paymentStep = "payment"
-                }
+                paymentStep = "payment"
                 showingPayment = true
             }
             return
@@ -4112,68 +4185,146 @@ class POSViewModel: ObservableObject {
         }
     }
     
-    // MARK: - Split Bill Init
-    
-    func initSplitBySeat() {
-        var assignments: [Int: [Int: Int]] = [:]
-        for i in 0..<guestCount {
-            assignments[i] = [:]
-        }
-        for (cartIndex, item) in cart.enumerated() {
-            guard item.seat != "C", item.parentLocalId == nil else { continue }
-            if item.seat.hasPrefix("A"), let seatNum = Int(item.seat.dropFirst()), seatNum >= 1, seatNum <= guestCount {
-                assignments[seatNum - 1, default: [:]][cartIndex] = item.quantity
-            }
-        }
-        itemAssignments = assignments
-        splitBillType = "by-seat"
+    // MARK: - Dividir la cuenta en tickets
+
+    /// Lo que se puede asignar: los incluidos de un paquete van con su platillo.
+    var splittableItems: [CartItem] {
+        let ids = Set(cart.map(\.id))
+        return cart.filter { item in !(item.parentLocalId.map { ids.contains($0) } ?? false) }
     }
 
-    func initSplitCustom() {
-        var assignments: [Int: [Int: Int]] = [:]
-        for i in 0..<guestCount {
-            assignments[i] = [:]
-        }
-        itemAssignments = assignments
-        splitBillType = "custom"
+    func packageChildren(of item: CartItem) -> [CartItem] {
+        cart.filter { $0.parentLocalId == item.id }
     }
 
-    // MARK: - Split Bill → Tickets separados
+    func splitKey(_ item: CartItem) -> String { item.itemId ?? item.id.uuidString }
 
-    /// Convierte las asignaciones (asiento -> [índice de carrito: cantidad])
-    /// en tickets/órdenes nuevas, una por asiento con productos asignados.
-    /// Cada ticket se cobra después con el flujo normal de pago (un solo
-    /// método por ticket) — reemplaza al viejo cobro inline por persona.
+    func splitUnitTotal(_ item: CartItem) -> Double {
+        guard item.quantity > 0, !item.isGuest else { return 0 }
+        return item.netTotal / Double(item.quantity)
+    }
+
+    func splitAssigned(_ item: CartItem, to ticket: Int) -> Int {
+        itemAssignments[ticket]?[splitKey(item)] ?? 0
+    }
+
+    func splitRemaining(_ item: CartItem) -> Int {
+        max(0, item.quantity - itemAssignments.values.reduce(0) { $0 + ($1[splitKey(item)] ?? 0) })
+    }
+
+    func splitTicketTotal(_ ticket: Int) -> Double {
+        splittableItems.reduce(0) { $0 + splitUnitTotal($1) * Double(splitAssigned($1, to: ticket)) }
+    }
+
+    func splitTicketUnits(_ ticket: Int) -> Int {
+        splittableItems.reduce(0) { $0 + splitAssigned($1, to: ticket) }
+    }
+
+    var splitUnassignedUnits: Int { splittableItems.reduce(0) { $0 + splitRemaining($1) } }
+    var splitUnassignedTotal: Double {
+        splittableItems.reduce(0) { $0 + splitUnitTotal($1) * Double(splitRemaining($1)) }
+    }
+
+    /// Tickets con algo asignado.
+    var splitFilledTickets: [Int] { (0..<splitTicketCount).filter { splitTicketUnits($0) > 0 } }
+
+    /// En cuántas cuentas queda la mesa, contando lo que no se asignó.
+    var splitResultCount: Int { splitFilledTickets.count + (splitUnassignedUnits > 0 ? 1 : 0) }
+
+    var canSplitBill: Bool {
+        selectedTable != nil && splittableItems.reduce(0) { $0 + $1.quantity } > 1
+    }
+
+    /// Entra a dividir con lo que ya está marcado por asiento.
+    func beginSplitBill() {
+        splitTicketCount = min(max(2, guestCount), 12)
+        currentPersonIndex = 0
+        splitBySeat()
+        paymentStep = "split-assign"
+    }
+
+    func splitBySeat() {
+        var assignments: [Int: [String: Int]] = [:]
+        for item in splittableItems where item.seat.hasPrefix("A") {
+            guard let seat = Int(item.seat.dropFirst()), seat >= 1 else { continue }
+            splitTicketCount = max(splitTicketCount, seat)
+            assignments[seat - 1, default: [:]][splitKey(item)] = item.quantity
+        }
+        itemAssignments = assignments
+    }
+
+    func setSplitAssigned(_ item: CartItem, to ticket: Int, quantity: Int) {
+        let limit = splitAssigned(item, to: ticket) + splitRemaining(item)
+        let value = min(max(0, quantity), limit)
+        itemAssignments[ticket, default: [:]][splitKey(item)] = value > 0 ? value : nil
+    }
+
+    /// Un toque: lo libre va al ticket activo; si ya está aquí, se quita; si está
+    /// completo en otro, se pasa a este.
+    func toggleSplitItem(_ item: CartItem) {
+        let ticket = currentPersonIndex
+        let remaining = splitRemaining(item)
+        if remaining > 0 {
+            setSplitAssigned(item, to: ticket, quantity: splitAssigned(item, to: ticket) + remaining)
+        } else if splitAssigned(item, to: ticket) > 0 {
+            setSplitAssigned(item, to: ticket, quantity: 0)
+        } else {
+            for other in itemAssignments.keys { itemAssignments[other]?[splitKey(item)] = nil }
+            setSplitAssigned(item, to: ticket, quantity: item.quantity)
+        }
+    }
+
+    /// Convierte las asignaciones en tickets/órdenes, que se cobran después con
+    /// el flujo normal de pago. Si no sobra nada, el primer ticket se queda en la
+    /// orden original (conserva número, pase de lealtad e historial) en vez de
+    /// vaciarla y cancelarla.
     func handleCreateSplitTickets() {
-        guard let orderId = currentOrderId else { return }
-        guard let table = selectedTable else { return }
+        guard let orderId = currentOrderId, let table = selectedTable, !confirmingOrder else { return }
 
-        var groups: [[(orderItemId: String, quantity: Int)]] = []
-        for personIndex in 0..<guestCount {
-            guard let assigned = itemAssignments[personIndex], !assigned.isEmpty else { continue }
-            var group: [(orderItemId: String, quantity: Int)] = []
-            for (cartIndex, qty) in assigned {
-                guard cartIndex < cart.count, qty > 0, let itemId = cart[cartIndex].itemId else { continue }
-                group.append((orderItemId: itemId, quantity: qty))
-            }
-            if !group.isEmpty { groups.append(group) }
-        }
-        guard !groups.isEmpty else {
-            showToast("No hay productos asignados a ningún ticket", isError: true)
+        let items = splittableItems
+        guard items.allSatisfy({ $0.itemId != nil }) else {
+            showToast("Hay platillos sin guardar. Sal de la mesa, vuelve a entrar e inténtalo de nuevo.", isError: true)
             return
         }
+        let resultCount = splitResultCount
+        guard resultCount > 1 else {
+            showToast("Reparte los platillos en al menos dos tickets", isError: true)
+            return
+        }
+        var groups: [[(orderItemId: String, quantity: Int)]] = splitFilledTickets.map { ticket in
+            items.compactMap { item in
+                let quantity = splitAssigned(item, to: ticket)
+                guard quantity > 0, let itemId = item.itemId else { return nil }
+                return (orderItemId: itemId, quantity: quantity)
+            }
+        }
+        if splitUnassignedUnits == 0 { groups.removeFirst() }
 
         confirmingOrder = true
+        isSyncingCartToServer = true
         Task {
             do {
                 try await APIService.shared.createSplitTickets(orderId: orderId, groups: groups)
-                showToast("Cuenta dividida en \(groups.count) ticket\(groups.count == 1 ? "" : "s")")
+                let orders = try? await APIService.shared.fetchOrdersByTable(tableId: table.id)
+                isSyncingCartToServer = false
                 confirmingOrder = false
-                handleSelectTable(table)
+                guard selectedTable?.id == table.id else { return }
+                resetPaymentState()
+                clearTableTickets()
+                showToast("Cuenta dividida en \(resultCount) tickets")
+                if let orders {
+                    syncTableTickets(orders.filter { $0.paymentStatus != "paid" && $0.status != "completed" })
+                } else {
+                    // Ya se dividió, pero no pudimos leerla: no dejar la cuenta vieja para cobrar.
+                    cart = []
+                    currentOrderId = nil
+                    currentScreen = .tableSelection
+                }
             } catch {
+                isSyncingCartToServer = false
+                confirmingOrder = false
                 let message = (error as? APIError)?.errorDescription ?? "Error al dividir la cuenta en tickets"
                 showToast(message, isError: true)
-                confirmingOrder = false
             }
         }
     }
@@ -4705,47 +4856,37 @@ class POSViewModel: ObservableObject {
         return data
     }
     
-    func printSeatPreAccount(seatIndex: Int) async {
-        let assigned = itemAssignments[seatIndex] ?? [:]
-        guard !assigned.isEmpty else { return }
-
-        var ticketItems: [[String: Any]] = []
-        for (ci, qty) in assigned.sorted(by: { $0.key < $1.key }) {
-            guard ci < cart.count, qty > 0 else { continue }
-            let item = cart[ci]
-            let unitPrice = item.originalPrice ?? item.unitPrice
-            let originalTotal = Int(Double(qty) * unitPrice)
-            let mods = parseModifiersForTicket(item.customModifiers)
-            let modsUnitTotal = mods.reduce(0.0) { $0 + (Double($1["price"] as? String ?? "0") ?? 0) }
-            let baseTotal = originalTotal - Int(modsUnitTotal * Double(qty))
-            var dict: [String: Any] = [
-                "name": item.productName,
-                "qty": qty,
-                "price": unitPrice,
-                "total": baseTotal
-            ]
-            if let pn = item.promotionName { dict["promotionName"] = pn }
-            if !mods.isEmpty { dict["modifiers"] = mods }
-            ticketItems.append(dict)
+    func printSplitPreAccount(ticket: Int) async {
+        // Mismos renglones que el ticket de cuenta: cada paquete con sus incluidos.
+        var items: [CartItem] = []
+        for item in splittableItems {
+            let quantity = splitAssigned(item, to: ticket)
+            guard quantity > 0 else { continue }
+            var part = item
+            part.quantity = quantity
+            part.promotionDiscount = item.promotionDiscount.map { $0 * Double(quantity) / Double(item.quantity) }
+            items.append(part)
+            items += packageChildren(of: item).map { child in
+                var included = child
+                if child.quantity % item.quantity == 0 {
+                    included.quantity = child.quantity / item.quantity * quantity
+                }
+                return included
+            }
         }
-
-        let subtotal = assigned.reduce(0.0) { sum, entry in
-            let (ci, qty) = entry
-            guard ci < cart.count, cart[ci].quantity > 0 else { return sum }
-            let item = cart[ci]
-            let lineTotal = (item.originalPrice ?? item.unitPrice) * Double(item.quantity) - (item.promotionDiscount ?? 0)
-            return sum + (lineTotal / Double(item.quantity)) * Double(qty)
-        }
+        guard !items.isEmpty else { return }
+        let lines = ticketLines(for: items)
+        let total = lines.subtotal - lines.promotionDiscount
 
         await PrintService.shared.printSeatBill(
             tableNumber: selectedTable?.number,
             orderNumber: currentOrderNumber.map { String($0) } ?? "",
-            seatLabel: "Asiento \(seatIndex + 1)",
-            items: ticketItems,
-            subtotal: subtotal,
+            seatLabel: "Ticket \(ticket + 1)",
+            items: lines.lines,
+            subtotal: total,
             tip: 0,
             discount: nil,
-            total: subtotal,
+            total: total,
             paymentMethod: nil
         )
     }
@@ -4754,8 +4895,23 @@ class POSViewModel: ObservableObject {
     
     func handleConfirmOrder() {
         emitCustomerDisplayState(mode: "idle", force: true)
-        showToast("Orden completada")
 
+        // Quedan tickets por cobrar en esta mesa: pasa al siguiente sin salir.
+        if selectedTable != nil, let next = tableTickets?.first(where: { $0.id != currentOrderId }) {
+            let pending = (tableTickets?.count ?? 1) - 1
+            showToast("Ticket cobrado · \(pending == 1 ? "queda 1" : "quedan \(pending)") por cobrar")
+            clearParkedPayment(tableId: selectedTable?.id)
+            removePaidTicket()
+            openTicket(next)
+            Task { await refreshOrderFromSocket() }
+            return
+        }
+
+        showToast("Orden completada")
+        leaveTableAfterPayment()
+    }
+
+    private func leaveTableAfterPayment() {
         // El cobro se finalizó: quita cualquier cobro parqueado de esta mesa.
         clearParkedPayment(tableId: selectedTable?.id)
 
@@ -4777,8 +4933,6 @@ class POSViewModel: ObservableObject {
         customTip = ""
         showCustomTip = false
         tipPaymentMethod = nil
-        splitBillMode = false
-        splitBillType = "by-seat"
         itemAssignments = [:]
         selectedDiscount = nil
         guestItemsSelection = []
@@ -5005,13 +5159,13 @@ class POSViewModel: ObservableObject {
     }
     
     func addLoyaltyStamps() {
-        guard let card = loyaltyCard else { return }
+        guard let card = loyaltyCard, !loadingCard else { return }
         loadingCard = true
         Task {
             do {
                 let updated = try await APIService.shared.addStamps(cardId: card.id, count: loyaltyStampsToAdd)
                 loyaltyCard = updated
-                showToast("\(loyaltyStampsToAdd) sello(s) agregado(s) a \(updated.displayName)")
+                showToast("\(loyaltyStampsToAdd == 1 ? "1 sello agregado" : "\(loyaltyStampsToAdd) sellos agregados") a \(updated.displayName)")
                 loyaltyStampsToAdd = 1
             } catch {
                 showToast("Error agregando sellos", isError: true)

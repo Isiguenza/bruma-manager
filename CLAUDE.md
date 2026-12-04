@@ -974,6 +974,26 @@ UI: en el dashboard, botón "Editar pago" en el modal de historial de
 **código muerto** — no se presenta en ningún lado) → botón "Editar método de
 pago y propina" → `EditOrderPaymentSheet` (archivo propio, reusable).
 
+## Dividir la cuenta en tickets
+
+`POST /api/orders/:id/split-into-tickets` crea órdenes hermanas
+(`split_group_id`) en un solo `db.batch`. **Los incluidos de un paquete no se
+asignan: siguen a su platillo** (antes se quedaban en la orden original y salía
+un ticket de puros $0); al partir un renglón se clonan con sus incluidos y
+selecciones. Si todo quedó asignado, el POS deja el primer ticket en la orden
+original en vez de vaciarla y cancelarla. El % de lealtad se copia a todos los
+tickets; la tarjeta NO (cada uno sumaría su sello).
+
+En el POS, una sola pantalla (`SplitBillViews.swift`, `paymentStep =
+"split-assign"`). `itemAssignments` usa `splitKey` (id del servidor), nunca el
+índice del carrito ni el id local: ambos cambian con cada `order:updated`.
+`tableTickets != nil` = modo tickets: el carrito es de UN ticket, y
+`refreshOrderFromSocket`/`applyOrderUpdatedPayload` pasan por
+`syncTableTickets` en vez de fusionar las órdenes de la mesa (fusionarlas hacía
+cobrar varios tickets en uno). Lo no enviado de cada ticket vive en
+`unsentByTicket`. Mientras se cobra o en "Pago completado" no se toca el
+carrito; al terminar se pasa solo al siguiente ticket.
+
 ## Promociones
 
 El POS web (`app/bar`, `app/dispatch`, `orders/new|pay|dispatch`) se **eliminó**
@@ -1270,3 +1290,75 @@ debe contar hijos.
 **no** marca a los hijos. En `convertOrdersToBatches` el hijo hereda el batch de
 su raíz de forma explícita (`rootId(for:)` sube la cadena), no por coincidencia
 de los 30s de gap.
+
+## Menú impreso (Figma)
+
+Archivo `BRUMA`, fileKey `yA1oTyRNWjfdAjln2C79b7`
+(https://www.figma.com/design/yA1oTyRNWjfdAjln2C79b7/BRUMA?node-id=6-368). Se
+edita con el MCP de Figma (`use_figma`). No hay código en este repo: el menú
+impreso, el POS y la web se actualizan **por separado**.
+
+**Páginas de Figma:** `Page 1` (`0:1`) = menú original con el texto en curvas,
+solo referencia, no tocar. `Menú nuevo` (`6:368`) = el bueno. `Fotos` (`7:224`)
+= fotos sacadas del menú web. `Componentes` (`7:225`) = platillo, logo, íconos,
+QR, anzuelo.
+
+**Hojas** (frames carta, 816×1056 = 8.5×11" a 96 dpi; márgenes de 52; dos
+columnas de 328 en x=52 y x=436):
+
+| Hoja | Nodo | Contenido |
+|---|---|---|
+| 1 · Portada | `4:76` | Fondo verde, línea de pesca, pez del logo, BRUMA |
+| 2 · Entradas | `5:2` | Empanadas, tostadas, quesadillas, Para picar (roca, chicharrón de atún) |
+| 3 · Fríos | `5:110` | Aguachile, ceviches, cocteles |
+| 4 · Plato fuerte | `5:235` | Camarones, especiales |
+| 5 · Pescados y caldos | `10:330` | Filetes, pescaditos, caldos |
+| 6 · Tacos y extras | `8:225` | Tacos, órdenes y extras |
+| 7 · Paquetes | `10:371` | Hazlo paquete +$50 |
+| 8 · Bebidas y postres | `8:312` | Bebidas, Prepárala, postres, QR, redes, leyenda de precios |
+
+**Sistema:** variables de color `BRUMA` (Crema `F0EEE1`, Verde profundo
+`004B49`, Turquesa `16BAAE`) y estilos de texto `Menú/*`. Títulos en **Gloock**
+(sustituto gratis de Larken, de Adobe Fonts); lo demás en **Montserrat**,
+incluidos los precios: en Gloock chico el "$" se lee "S". Cada renglón es una
+instancia de `Platillo` (`4:44`), variantes `Precio=Único` y `Precio=Pieza y
+orden` (las etiquetas se cambian, p. ej. Mediano/Grande). Se edita por
+propiedades (`setProperties`), no tocando el texto interno. Fotos con radio 28.
+
+**Gustos del dueño:** minimalista y fancy; títulos de hoja no gigantes (60 px);
+las reglas de paquetes en **puro texto** (probó etiquetas y lista con líneas y
+las rechazó). Las opciones del filete sí van en etiquetas redondeadas.
+
+**Gotchas al editar con `use_figma`:**
+- `createAutoLayout` nace con fondo blanco: pasar `fills: []`.
+- `setBoundVariableForPaint` pierde la `opacity`: reasignarla después.
+- Si cambias el tamaño de una foto con `scaleMode: 'CROP'`, recalcula
+  `imageTransform` o se deforma; desfase + escala no puede pasar de 1.
+- Las columnas recortan lo que se salga de 328 px: tomar captura tras cada
+  cambio de texto. La hoja 5 está al límite de alto.
+
+**Reglas de paquete (lo impreso):** precio del platillo + $50 incluye una
+entrada y un refresco. Aplica en aguachiles, camarones, pescados, caldos,
+especiales y tacos; no en ceviches ni cocteles. Tacos y pescaditos fritos solo
+por orden, no por pieza. Entrada: pescadito o quesadilla (camarón, pulpo al
+ajillo, pescado) incluidos; empanada +$20 (camarón, pulpo, mixta); tostada +$25
+(camarón, pescado, pulpo, calamar). Bebida: naranjada/limonada +$5; preparado
+con limón y sal +$5; preparado con chamoy y chilito en polvo +$10. Los dos
+preparados cuestan lo mismo fuera de paquete (sección "Prepárala").
+
+**Pendiente (al 4 de diciembre de 2026; borrar lo que se vaya resolviendo):**
+- Precios en $0: chicharrón de atún, filete de pescado, pescado empapelado,
+  clamato tradicional, clamato mineral.
+- Foto del pescado empapelado: reemplazar el frame `Foto pendiente · Pescado
+  empapelado` de la hoja 5.
+- Confirmar textos que no dio el dueño: descripción del chicharrón de atún
+  (inventada, genérica) y del caldo de camarón pelado (venía cortada).
+- Confirmar que los clamatos son dos: tradicional (limón y sal) y mineral (agua
+  mineral, jugo de limón y sal).
+- Impreso ≠ sistema: camarones roca $169 vs $186; taco de camarón $80/$220 y
+  tortilla de harina vs $85/$218 y maíz.
+- Decidir si entran los cafés y el consomé de camarón ($75): están en el
+  sistema y no en el impreso.
+- Dar de alta en POS/web los platillos nuevos, quitar camarones en crema
+  chipotle, renombrar "Pescaditos Pqt" a "Pescaditos con guarnición" y revisar
+  que el flujo "Paquete" cobre estas reglas. No se tocó nada de eso.
