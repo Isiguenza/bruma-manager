@@ -72,6 +72,10 @@ struct CartView: View {
         }
     }
     
+    /// Un `Menu` ignora `foregroundStyle`: el dorado va horneado en la imagen.
+    private static let loyaltyMenuIcon = (UIImage(systemName: "star.fill") ?? UIImage())
+        .withTintColor(UIColor(Color.loyaltyGold), renderingMode: .alwaysOriginal)
+
     private var headerButtons: some View {
         HStack(spacing: 8) {
             Button {
@@ -105,6 +109,15 @@ struct CartView: View {
                 } label: {
                     Label("Menú Admin", systemImage: "gearshape.fill")
                 }
+
+                Button { vm.showLoyaltyPassSheet = true } label: {
+                    Label {
+                        Text(vm.loyaltyCard.map { "Pase de lealtad · \($0.customerName)" } ?? "Pase de lealtad")
+                    } icon: {
+                        Image(uiImage: Self.loyaltyMenuIcon)
+                    }
+                }
+                .tint(Color.loyaltyGold)
                 Divider()
 
                 Button { vm.toggleRush() } label: {

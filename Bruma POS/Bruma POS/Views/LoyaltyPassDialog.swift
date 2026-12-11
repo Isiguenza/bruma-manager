@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Menú Admin → Pase de lealtad. La cámara vive DENTRO del modal; al leer el
+/// Menú de la mesa → Pase de lealtad. La cámara vive DENTRO del modal; al leer el
 /// pase, el mismo modal muestra al cliente, sus sellos y premios. El pase queda
 /// ligado a la orden (`linkLoyaltyCard`), suma sellos al cobrar, y desde aquí se
 /// entra a elegir en el carrito el platillo que es el premio.

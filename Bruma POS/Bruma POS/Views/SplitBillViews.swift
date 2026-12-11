@@ -7,6 +7,9 @@ import SwiftUI
 struct SplitBillView: View {
     @ObservedObject var vm: POSViewModel
 
+    /// Platillo de otro ticket que se quiere pasar al activo, en espera de confirmar.
+    @State private var pendingMove: CartItem?
+
     private static let palette: [Color] = [.blue, .purple, .orange, .teal, .pink, .green, .indigo, .red]
     static func color(_ ticket: Int) -> Color { palette[ticket % palette.count] }
 
@@ -19,13 +22,25 @@ struct SplitBillView: View {
             ScrollView(showsIndicators: false) {
                 LazyVStack(spacing: 8) {
                     ForEach(vm.splittableItems, id: \.splitRowId) { item in
-                        SplitItemCard(vm: vm, item: item, ticket: activeTicket)
+                        SplitItemCard(vm: vm, item: item, ticket: activeTicket) { pendingMove = item }
                     }
                 }
                 .padding(.horizontal, 24)
                 .padding(.vertical, 12)
             }
             footer
+        }
+        .alert(
+            "¿Cambiar de ticket?",
+            isPresented: Binding(get: { pendingMove != nil }, set: { if !$0 { pendingMove = nil } }),
+            presenting: pendingMove
+        ) { item in
+            Button("Cancelar", role: .cancel) {}
+            Button("Pasar a Ticket \(activeTicket + 1)") {
+                withAnimation(.snappy) { vm.moveSplitItem(item, to: activeTicket) }
+            }
+        } message: { item in
+            Text("\(item.quantity)× \(item.productName) ya está en \(vm.splitLocationLabel(item, excluding: activeTicket)). Se va a quitar de ahí y pasará a Ticket \(activeTicket + 1).")
         }
     }
 
@@ -137,6 +152,19 @@ struct SplitBillView: View {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(isActive ? .isSelected : [])
+        .contextMenu {
+            Button(role: .destructive) {
+                withAnimation(.snappy) { vm.removeSplitTicket(ticket) }
+            } label: {
+                Label("Eliminar ticket \(ticket + 1)", systemImage: "trash")
+            }
+            .disabled(vm.splitTicketCount <= 2)
+            if vm.splitTicketCount <= 2 {
+                Text("Se necesitan al menos 2 tickets")
+            } else if units > 0 {
+                Text("Sus platillos quedan sin asignar")
+            }
+        }
     }
 
     private var footer: some View {
@@ -207,6 +235,7 @@ private struct SplitItemCard: View {
     @ObservedObject var vm: POSViewModel
     let item: CartItem
     let ticket: Int
+    let requestMove: () -> Void
 
     private var color: Color { SplitBillView.color(ticket) }
     private var assignedHere: Int { vm.splitAssigned(item, to: ticket) }
@@ -215,11 +244,13 @@ private struct SplitItemCard: View {
         let children = vm.packageChildren(of: item)
         let isPackage = item.packageLabel != nil || !children.isEmpty
         let isHere = assignedHere > 0
+        let isLocked = vm.isSplitItemLocked(item, in: ticket)
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top, spacing: 12) {
-                Image(systemName: isHere ? "checkmark.circle.fill" : "circle")
-                    .font(.title2)
+                Image(systemName: isLocked ? "lock.fill" : isHere ? "checkmark.circle.fill" : "circle")
+                    .font(isLocked ? .body : .title2)
+                    .frame(width: 28, height: 28)
                     .foregroundColor(isHere ? color : Color(white: 0.4))
 
                 VStack(alignment: .leading, spacing: 5) {
@@ -262,6 +293,7 @@ private struct SplitItemCard: View {
                 }
             }
             .padding(14)
+            .opacity(isLocked ? 0.55 : 1)
 
             if !children.isEmpty {
                 VStack(alignment: .leading, spacing: 0) {
@@ -287,9 +319,14 @@ private struct SplitItemCard: View {
                 .padding(.leading, 48)
                 .padding(.trailing, 14)
                 .padding(.bottom, 14)
+                .opacity(isLocked ? 0.55 : 1)
             }
 
-            if item.quantity > 1 { quantityRow }
+            if isLocked {
+                lockedRow
+            } else if item.quantity > 1 {
+                quantityRow
+            }
         }
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -301,11 +338,35 @@ private struct SplitItemCard: View {
         )
         .contentShape(Rectangle())
         .onTapGesture {
+            guard !isLocked else { return }
             Haptics.tap()
             withAnimation(.snappy) { vm.toggleSplitItem(item) }
         }
         .disabled(vm.confirmingOrder)
         .accessibilityAddTraits(isHere ? [.isButton, .isSelected] : .isButton)
+    }
+
+    /// Ya está en otro ticket: se dice en cuál, y moverlo pide confirmación.
+    private var lockedRow: some View {
+        HStack(spacing: 10) {
+            Text("Ya está en \(vm.splitLocationLabel(item, excluding: ticket))")
+                .font(.subheadline.weight(.medium))
+                .foregroundColor(Color(white: 0.75))
+            Spacer(minLength: 8)
+            Button {
+                Haptics.tap()
+                requestMove()
+            } label: {
+                Text("Asignar a este ticket")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 16)
+                    .frame(height: 44)
+            }
+            .buttonStyle(.flatCapsuleNeutral)
+        }
+        .padding(.leading, 54)
+        .padding(.trailing, 14)
+        .padding(.bottom, 12)
     }
 
     /// Varias unidades: cuántas van en el ticket activo.

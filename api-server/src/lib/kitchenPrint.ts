@@ -41,6 +41,34 @@ interface PrintKitchenComandaOptions {
   items: PrintableItem[];
 }
 
+/** Estación de la comanda impresa: cocina recibe un ticket (con corte) por
+ * estación, en el orden bebidas → café → postres → alimentos. Café y Postres se
+ * reconocen por el NOMBRE de su categoría (Café también es isBeverage, por eso
+ * se revisa antes que la bandera de bebida). */
+export type KitchenStation = "bebidas" | "cafe" | "postres" | "alimentos";
+
+function stationFor(categoryName: string | null | undefined, isBeverage: boolean): KitchenStation {
+  const name = (categoryName || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
+  if (/\bcafe/.test(name)) return "cafe";
+  if (/\bpostre/.test(name)) return "postres";
+  if (isBeverage) return "bebidas";
+  return "alimentos";
+}
+
+async function resolveCategoryNames(productIds: string[]): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  if (productIds.length === 0) return map;
+  const products = await db.query.products.findMany({
+    where: inArray(schema.products.id, Array.from(new Set(productIds))),
+    columns: { id: true },
+    with: { category: { columns: { name: true } } },
+  });
+  for (const p of products as any[]) {
+    if (p.category?.name) map.set(p.id, p.category.name);
+  }
+  return map;
+}
+
 /** ¿Cuáles de estos productos son bebida? Misma lógica que GET /orders usa
  * para el ruteo "solo bebidas": categoría marcada isBeverage, o el flujo del
  * producto mismo lo marca así. */
@@ -249,6 +277,7 @@ export async function printKitchenComanda(opts: PrintKitchenComandaOptions): Pro
     .filter((id): id is string => !!id);
   const beverageIds = await resolveBeverageFlags(productIds);
   const subcategoryNames = await resolveSubcategoryNames(productIds);
+  const categoryNames = await resolveCategoryNames(productIds);
   const selectionStepsByItemId = await resolveSelectionSteps(opts.items);
 
   const items = opts.items.map((item) => {
@@ -258,12 +287,14 @@ export async function printKitchenComanda(opts: PrintKitchenComandaOptions): Pro
     const flowSteps = selectionSteps && selectionSteps.length > 0
       ? selectionSteps
       : buildFlowSteps(item.customModifiers);
+    const isBeverage = item.productId ? beverageIds.has(item.productId) : false;
     return {
       name: subName ? `${subName} - ${baseName}` : baseName,
       qty: item.quantity,
       seat: item.seat || "C",
       course: item.course || 1,
-      isBeverage: item.productId ? beverageIds.has(item.productId) : false,
+      isBeverage,
+      station: stationFor(item.productId ? categoryNames.get(item.productId) : null, isBeverage),
       ...(item.parentName ? { parentName: item.parentName } : {}),
       ...(item.isPackageChild ? { isPackageChild: true } : {}),
       ...(item.packageLabel ? { packageLabel: item.packageLabel } : {}),

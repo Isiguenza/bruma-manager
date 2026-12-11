@@ -1329,6 +1329,264 @@ function sendToKitchenPrinter(content) {
   });
 }
 
+// Comanda de cocina por estación: cada estación sale en su propio ticket con
+// corte, en este orden. Un incluido de paquete sale en el ticket de su platillo
+// padre (la bebida del paquete NO se separa del paquete). Si el payload no trae
+// `station` (clientes viejos que imprimen directo), cae a isBeverage.
+const KITCHEN_STATIONS = [
+  { key: "bebidas", title: "BEBIDAS" },
+  { key: "cafe", title: "CAFÉ" },
+  { key: "postres", title: "POSTRES" },
+  { key: "alimentos", title: "ALIMENTOS" },
+];
+
+function itemStation(item) {
+  if (KITCHEN_STATIONS.some((s) => s.key === item?.station)) return item.station;
+  return item?.isBeverage ? "bebidas" : "alimentos";
+}
+
+/** Agrupa por estación; los hijos de paquete van con su padre. */
+function splitComandaByStation(items) {
+  const parents = items.filter((item) => !isPackageChild(item));
+  const stationOf = (item) => {
+    if (isPackageChild(item) && item.parentName) {
+      const parent = parents.find((p) => matchesPackageParent(p.name, item.parentName));
+      if (parent) return itemStation(parent);
+    }
+    return itemStation(item);
+  };
+  const groups = new Map();
+  for (const item of items) {
+    const key = stationOf(item);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(item);
+  }
+  return KITCHEN_STATIONS
+    .filter((s) => groups.has(s.key))
+    .map((s) => ({ ...s, items: groups.get(s.key) }));
+}
+
+function buildComandaTicket({ title, tableNumber, orderNumber, customerName, items, guestCount, isPractice, timeStr }) {
+  let content = "";
+
+  // Inicializar impresora
+  content += commands.init;
+
+  // Modo Práctica: letrero grande hasta arriba, antes que nada más — la
+  // comanda es real (imprime/aparece en el Pase) pero nunca se debe
+  // confundir con un pedido real de cocina.
+  if (isPractice) {
+    content += commands.alignCenter;
+    content += commands.bold;
+    content += commands.textSizeLarge;
+    content += "MODO\nPRACTICA\n";
+    content += commands.textSizeNormal;
+    content += commands.boldOff;
+    content += commands.feedLine;
+    content += solidLine() + commands.feedLine;
+    content += commands.feedLine;
+  }
+
+  // Header
+  content += commands.alignCenter;
+  content += commands.bold;
+  content += commands.textSizeDouble;
+  content += `${title}\n`;
+  content += commands.textSizeNormal;
+  content += commands.boldOff;
+  content += commands.feedLine;
+  content += solidLine() + commands.feedLine;
+  content += commands.feedLine;
+
+  // Mesa y número de orden
+  content += commands.alignLeft;
+  content += commands.bold;
+  content += commands.textSizeDouble;
+  const label = tableNumber ? `MESA ${tableNumber}` : "PARA LLEVAR";
+  const orderText = `#${orderNumber || ''}`;
+  const spaces = Math.max(1, 24 - label.length - orderText.length);
+  content += label + " ".repeat(spaces) + orderText + "\n";
+  content += commands.textSizeNormal;
+  content += commands.boldOff;
+  
+  // Guest count (pax) - SIEMPRE mostrar
+  const paxCount = guestCount || 1;
+  content += commands.alignCenter;
+  content += commands.bold;
+  content += `${paxCount} PAX\n`;
+  content += commands.boldOff;
+  
+  // Nombre del cliente (si es delivery con plataforma, mostrar logo)
+  if (customerName) {
+    const platformMatchComanda = customerName.match(/^(Uber|Rappi|Didi)\s*#([A-Za-z0-9]{4})/i);
+    if (platformMatchComanda) {
+      const platformName = platformMatchComanda[1];
+      const digits = platformMatchComanda[2];
+      content += commands.alignCenter;
+      content += commands.textSizeLarge;
+      content += commands.bold;
+      content += `${platformName} #${digits}\n`;
+      content += commands.boldOff;
+      content += commands.textSizeNormal;
+    } else {
+      content += commands.alignCenter;
+      content += commands.bold;
+      content += customerName + "\n";
+      content += commands.boldOff;
+    }
+  }
+  
+  content += commands.alignLeft;
+  content += commands.feedLine;
+  content += solidLine() + commands.feedLine;
+  content += commands.feedLine;
+
+  // Cocina prepara el paquete como un bloque: fuerte, entrada y bebida.
+  // El Pase conserva su propio ruteo; esta agrupación solo cambia papel.
+  const packageAwareItems = items;
+
+  const appendItem = (item, { packageChild = false } = {}) => {
+    const childPrefix = packageChild ? "   -> " : "";
+    const packageBadge = !packageChild && isPackageParent(item)
+      ? ` [${String(item.packageLabel || "PAQUETE").toUpperCase()}]`
+      : "";
+    const detailIndent = packageChild ? "      " : "   ";
+
+    content += commands.bold;
+    content += commands.textSizeTall;
+    content += `${childPrefix}${item.qty}x ${item.name}${packageBadge}\n`;
+    content += commands.textSizeNormal;
+    content += commands.boldOff;
+
+    if (item.frosting) {
+      content += commands.bold;
+      content += `${detailIndent}+ Frosting: ${item.frosting}\n`;
+      content += commands.boldOff;
+    }
+    if (item.topping) {
+      content += commands.bold;
+      content += `${detailIndent}+ Topping: ${item.topping}\n`;
+      content += commands.boldOff;
+    }
+    if (item.extra) {
+      content += commands.bold;
+      content += `${detailIndent}+ Extra: ${item.extra}\n`;
+      content += commands.boldOff;
+    }
+    // Entrada y bebida ya están debajo del fuerte como componentes. Las
+    // demás notas del flujo sí se conservan; el API marca las selecciones
+    // que ya tienen un hijo para no repetirlas aquí.
+    const hasSelectionMetadata = Array.isArray(item.flowSteps)
+      && item.flowSteps.some((step) => Object.prototype.hasOwnProperty.call(step || {}, "isChildItemSelection"));
+    const printableFlowSteps = Array.isArray(item.flowSteps) && (!isPackageParent(item) || hasSelectionMetadata)
+      ? item.flowSteps.filter((step) => {
+          const name = String(step?.name || "");
+          if (/hacer\s+paquete/i.test(name)) return false;
+          if (/^sin\s+paquete$/i.test(name)) return false;
+          return step?.isChildItemSelection !== true;
+        })
+      : [];
+    if (printableFlowSteps.length > 0) {
+      for (const step of printableFlowSteps) {
+        content += commands.bold;
+        content += `${detailIndent}-> ${step.name}\n`;
+        content += commands.boldOff;
+      }
+    }
+    if (item.notes) {
+      content += commands.bold;
+      content += `${detailIndent}> Nota: ${item.notes}\n`;
+      content += commands.boldOff;
+    }
+    content += commands.feedLine;
+  };
+  
+  // Todos los componentes (incluida la bebida) permanecen con el paquete.
+  if (packageAwareItems.length > 0) {
+    // Agrupar por asiento
+    const bySeat = {};
+    for (const item of packageAwareItems) {
+      const seat = item.seat || 'C';
+      if (!bySeat[seat]) bySeat[seat] = [];
+      bySeat[seat].push(item);
+    }
+    
+    // Ordenar asientos (C al final)
+    const seats = Object.keys(bySeat).sort((a, b) => {
+      if (a === 'C') return 1;
+      if (b === 'C') return -1;
+      return a.localeCompare(b);
+    });
+    
+    for (let i = 0; i < seats.length; i++) {
+      const seat = seats[i];
+      const seatItems = bySeat[seat];
+      
+      // Header de asiento
+      content += commands.bold;
+      content += commands.textSizeTall;
+      content += seat === 'C' ? 'COMPARTIDO\n' : `ASIENTO ${seat}\n`;
+      content += commands.textSizeNormal;
+      content += commands.boldOff;
+      content += commands.feedLine;
+      content += solidLine() + commands.feedLine;
+      content += commands.feedLine;
+
+      // Agrupar por tiempo dentro del asiento
+      const byCourse = {};
+      for (const item of seatItems) {
+        const course = item.course || 1;
+        if (!byCourse[course]) byCourse[course] = [];
+        byCourse[course].push(item);
+      }
+      
+      const courses = Object.keys(byCourse).sort((a, b) => a - b);
+      
+      for (let j = 0; j < courses.length; j++) {
+        const course = courses[j];
+        const courseItems = keepPackageItemsTogether(byCourse[course]);
+        
+        // Header de tiempo (solo si hay múltiples tiempos)
+        if (courses.length > 1) {
+          content += commands.bold;
+          content += `  T${course}\n`;
+          content += commands.boldOff;
+        }
+        
+        // Parent rows and child rows are inserted in separate DB batches,
+        // so their incoming order is not necessarily adjacent. The helper
+        // has already placed each identifiable child under its parent.
+        for (const item of courseItems) {
+          appendItem(item, { packageChild: isPackageChild(item) });
+        }
+      }
+
+      // Separador entre asientos
+      if (i < seats.length - 1) {
+        content += commands.feedLine;
+        content += solidLine(2) + commands.feedLine;
+        content += commands.feedLine;
+      }
+    }
+  }
+  
+  content += commands.feedLine;
+  content += solidLine() + commands.feedLine;
+  content += commands.feedLine;
+  content += commands.alignCenter;
+  content += timeStr + "\n";
+  content += commands.feedLine;
+  content += solidLine() + commands.feedLine;
+
+  // Espacio y corte
+  content += commands.feedLine;
+  content += commands.feedLine;
+  content += commands.feed;
+  content += commands.cut;
+
+  return { content, label };
+}
+
 // Endpoint para imprimir comanda en cocina
 app.post('/print-comanda', async (req, res) => {
   try {
@@ -1341,227 +1599,27 @@ app.post('/print-comanda', async (req, res) => {
     const now = new Date();
     const timeStr = now.toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit", timeZone: "America/Mexico_City" });
 
-    let content = "";
-
-    // Inicializar impresora
-    content += commands.init;
-
-    // Modo Práctica: letrero grande hasta arriba, antes que nada más — la
-    // comanda es real (imprime/aparece en el Pase) pero nunca se debe
-    // confundir con un pedido real de cocina.
-    if (isPractice) {
-      content += commands.alignCenter;
-      content += commands.bold;
-      content += commands.textSizeLarge;
-      content += "MODO\nPRACTICA\n";
-      content += commands.textSizeNormal;
-      content += commands.boldOff;
-      content += commands.feedLine;
-      content += solidLine() + commands.feedLine;
-      content += commands.feedLine;
-    }
-
-    // Header
-    content += commands.alignCenter;
-    content += commands.bold;
-    content += commands.textSizeDouble;
-    content += "COMANDA\n";
-    content += commands.textSizeNormal;
-    content += commands.boldOff;
-    content += commands.feedLine;
-    content += solidLine() + commands.feedLine;
-    content += commands.feedLine;
-
-    // Mesa y número de orden
-    content += commands.alignLeft;
-    content += commands.bold;
-    content += commands.textSizeDouble;
-    const label = tableNumber ? `MESA ${tableNumber}` : "PARA LLEVAR";
-    const orderText = `#${orderNumber || ''}`;
-    const spaces = Math.max(1, 24 - label.length - orderText.length);
-    content += label + " ".repeat(spaces) + orderText + "\n";
-    content += commands.textSizeNormal;
-    content += commands.boldOff;
-    
-    // Guest count (pax) - SIEMPRE mostrar
-    const paxCount = guestCount || 1;
-    content += commands.alignCenter;
-    content += commands.bold;
-    content += `${paxCount} PAX\n`;
-    content += commands.boldOff;
-    
-    // Nombre del cliente (si es delivery con plataforma, mostrar logo)
-    if (customerName) {
-      const platformMatchComanda = customerName.match(/^(Uber|Rappi|Didi)\s*#([A-Za-z0-9]{4})/i);
-      if (platformMatchComanda) {
-        const platformName = platformMatchComanda[1];
-        const digits = platformMatchComanda[2];
-        content += commands.alignCenter;
-        content += commands.textSizeLarge;
-        content += commands.bold;
-        content += `${platformName} #${digits}\n`;
-        content += commands.boldOff;
-        content += commands.textSizeNormal;
-      } else {
-        content += commands.alignCenter;
-        content += commands.bold;
-        content += customerName + "\n";
-        content += commands.boldOff;
-      }
-    }
-    
-    content += commands.alignLeft;
-    content += commands.feedLine;
-    content += solidLine() + commands.feedLine;
-    content += commands.feedLine;
-
     // Cocina prepara el paquete como un bloque: fuerte, entrada y bebida.
     // El Pase conserva su propio ruteo; esta agrupación solo cambia papel.
-    const packageAwareItems = inferLegacyPackageChildren(items);
+    const groups = splitComandaByStation(inferLegacyPackageChildren(items));
+    const onlyFood = groups.length === 1 && groups[0].key === "alimentos";
 
-    const appendItem = (item, { packageChild = false } = {}) => {
-      const childPrefix = packageChild ? "   -> " : "";
-      const packageBadge = !packageChild && isPackageParent(item)
-        ? ` [${String(item.packageLabel || "PAQUETE").toUpperCase()}]`
-        : "";
-      const detailIndent = packageChild ? "      " : "   ";
-
-      content += commands.bold;
-      content += commands.textSizeTall;
-      content += `${childPrefix}${item.qty}x ${item.name}${packageBadge}\n`;
-      content += commands.textSizeNormal;
-      content += commands.boldOff;
-
-      if (item.frosting) {
-        content += commands.bold;
-        content += `${detailIndent}+ Frosting: ${item.frosting}\n`;
-        content += commands.boldOff;
-      }
-      if (item.topping) {
-        content += commands.bold;
-        content += `${detailIndent}+ Topping: ${item.topping}\n`;
-        content += commands.boldOff;
-      }
-      if (item.extra) {
-        content += commands.bold;
-        content += `${detailIndent}+ Extra: ${item.extra}\n`;
-        content += commands.boldOff;
-      }
-      // Entrada y bebida ya están debajo del fuerte como componentes. Las
-      // demás notas del flujo sí se conservan; el API marca las selecciones
-      // que ya tienen un hijo para no repetirlas aquí.
-      const hasSelectionMetadata = Array.isArray(item.flowSteps)
-        && item.flowSteps.some((step) => Object.prototype.hasOwnProperty.call(step || {}, "isChildItemSelection"));
-      const printableFlowSteps = Array.isArray(item.flowSteps) && (!isPackageParent(item) || hasSelectionMetadata)
-        ? item.flowSteps.filter((step) => {
-            const name = String(step?.name || "");
-            if (/hacer\s+paquete/i.test(name)) return false;
-            if (/^sin\s+paquete$/i.test(name)) return false;
-            return step?.isChildItemSelection !== true;
-          })
-        : [];
-      if (printableFlowSteps.length > 0) {
-        for (const step of printableFlowSteps) {
-          content += commands.bold;
-          content += `${detailIndent}-> ${step.name}\n`;
-          content += commands.boldOff;
-        }
-      }
-      if (item.notes) {
-        content += commands.bold;
-        content += `${detailIndent}> Nota: ${item.notes}\n`;
-        content += commands.boldOff;
-      }
-      content += commands.feedLine;
-    };
-    
-    // Todos los componentes (incluida la bebida) permanecen con el paquete.
-    if (packageAwareItems.length > 0) {
-      // Agrupar por asiento
-      const bySeat = {};
-      for (const item of packageAwareItems) {
-        const seat = item.seat || 'C';
-        if (!bySeat[seat]) bySeat[seat] = [];
-        bySeat[seat].push(item);
-      }
-      
-      // Ordenar asientos (C al final)
-      const seats = Object.keys(bySeat).sort((a, b) => {
-        if (a === 'C') return 1;
-        if (b === 'C') return -1;
-        return a.localeCompare(b);
+    let content = "";
+    let label = "";
+    for (const group of groups) {
+      const ticket = buildComandaTicket({
+        title: onlyFood ? "COMANDA" : group.title,
+        tableNumber, orderNumber, customerName, guestCount, isPractice, timeStr,
+        items: group.items,
       });
-      
-      for (let i = 0; i < seats.length; i++) {
-        const seat = seats[i];
-        const seatItems = bySeat[seat];
-        
-        // Header de asiento
-        content += commands.bold;
-        content += commands.textSizeTall;
-        content += seat === 'C' ? 'COMPARTIDO\n' : `ASIENTO ${seat}\n`;
-        content += commands.textSizeNormal;
-        content += commands.boldOff;
-        content += commands.feedLine;
-        content += solidLine() + commands.feedLine;
-        content += commands.feedLine;
-
-        // Agrupar por tiempo dentro del asiento
-        const byCourse = {};
-        for (const item of seatItems) {
-          const course = item.course || 1;
-          if (!byCourse[course]) byCourse[course] = [];
-          byCourse[course].push(item);
-        }
-        
-        const courses = Object.keys(byCourse).sort((a, b) => a - b);
-        
-        for (let j = 0; j < courses.length; j++) {
-          const course = courses[j];
-          const courseItems = keepPackageItemsTogether(byCourse[course]);
-          
-          // Header de tiempo (solo si hay múltiples tiempos)
-          if (courses.length > 1) {
-            content += commands.bold;
-            content += `  T${course}\n`;
-            content += commands.boldOff;
-          }
-          
-          // Parent rows and child rows are inserted in separate DB batches,
-          // so their incoming order is not necessarily adjacent. The helper
-          // has already placed each identifiable child under its parent.
-          for (const item of courseItems) {
-            appendItem(item, { packageChild: isPackageChild(item) });
-          }
-        }
-
-        // Separador entre asientos
-        if (i < seats.length - 1) {
-          content += commands.feedLine;
-          content += solidLine(2) + commands.feedLine;
-          content += commands.feedLine;
-        }
-      }
+      content += ticket.content;
+      label = ticket.label;
     }
-    
-    content += commands.feedLine;
-    content += solidLine() + commands.feedLine;
-    content += commands.feedLine;
-    content += commands.alignCenter;
-    content += timeStr + "\n";
-    content += commands.feedLine;
-    content += solidLine() + commands.feedLine;
 
-    // Espacio y corte
-    content += commands.feedLine;
-    content += commands.feedLine;
-    content += commands.feed;
-    content += commands.cut;
-
-    // Enviar a la impresora de cocina
+    // Un solo envío con todos los tickets: no se intercalan con otra comanda.
     await sendToKitchenPrinter(content);
 
-    console.log(`🍳 Comanda impresa: ${label} - ${items.length} items`);
+    console.log(`🍳 Comanda impresa: ${label} - ${items.length} items (${groups.map((g) => `${g.key}:${g.items.length}`).join(", ")})`);
     res.json({ success: true });
   } catch (error) {
     console.error("Error printing comanda:", error);

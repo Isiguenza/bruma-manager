@@ -80,6 +80,10 @@ deja de aplicar, corregirlo o borrarlo en vez de apilar notas viejas.
   `NeonDbError: Error connecting to database: AbortError` — parece caída de
   Neon pero no lo es. Revisar `tailscale status` primero; re-loguear lo
   arregla sin reiniciar (o `docker restart` para que tomen el DNS actual).
+  Lo mismo pasa **después de reiniciar el servidor**: los contenedores
+  arrancan antes que Tailscale, se quedan sin DNS (`EAI_AGAIN`, `fetch
+  failed` contra Neon, la API da 500) aunque `tailscale status` ya se vea
+  bien. Arreglo: `docker restart bruma-manager-{api-server,nextjs,print-server}-1`.
 - Varios `.md` en la raíz (`WALLET_SETUP.md`, `WHATSAPP_BUSINESS_SETUP.md`,
   `RESERVATIONS_SETUP.md`, `FLUJOS_PERSONALIZADOS.md`, etc.) son notas de
   features específicas, mayormente históricas — no son la fuente de verdad
@@ -215,7 +219,15 @@ subcategoría.
 `comandaItemName` invierte "Producto - Variante" → "Variante - Producto" (en
 cocina se lee primero el tamaño), y si el producto tiene subcategoría se le
 antepone: `"Frío - Capuccino"` (o `"Frío - Grande - Capuccino"` con variante).
-El ticket de cuenta/pre-cuenta NO invierte ni prefija. OJO: Bruma POS tiene
+El ticket de cuenta/pre-cuenta NO invierte ni prefija.
+**Un ticket por estación:** `kitchenPrint.ts` manda `station` por item
+(`stationFor`: categoría "Café" → `cafe`, "Postres" → `postres` — por NOMBRE de
+categoría; Café también es `is_beverage`, por eso va antes — `isBeverage` →
+`bebidas`, resto → `alimentos`) y `/print-comanda` (`splitComandaByStation`)
+imprime un ticket con corte por estación en ese orden, en un solo envío a la
+impresora. Un incluido de paquete sale en el ticket de su padre (la bebida del
+paquete NO se separa). Sin `station` (clientes que imprimen directo) cae a
+`isBeverage`. Si solo hay comida, el título sigue siendo "COMANDA". OJO: Bruma POS tiene
 copias client-side de `comandaItemName` (`POSViewModel.swift`) para el flujo
 de pedidos en línea — ahí el prefijo de subcategoría todavía no está.
 
@@ -606,7 +618,7 @@ saldría con la fecha del día siguiente.
 
 ## Pase de lealtad en el POS: lectura y canje de premio
 
-Se lee en **Menú Admin → Pase de lealtad** (`Views/LoyaltyPassDialog.swift`,
+Se lee en el **menú de la mesa (carrito) → Pase de lealtad** (`Views/LoyaltyPassDialog.swift`,
 cámara dentro del modal); la pantalla de cobro solo muestra un indicador. El
 pase se liga a la orden en el servidor (`PATCH /orders/:id {loyaltyCardId}` vía
 `POSViewModel.linkLoyaltyCard`) y se restaura al volver a la mesa (`didSet` de

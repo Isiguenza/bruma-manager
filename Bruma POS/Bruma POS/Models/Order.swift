@@ -38,7 +38,7 @@ struct Order: Codable, Identifiable {
     let deliveryLat: String?
     let deliveryLng: String?
     let estimatedReadyMinutes: Int?
-    /// Pase de lealtad ligado a la orden (se lee en Menú Admin → Pase de lealtad).
+    /// Pase de lealtad ligado a la orden (se lee en menú de la mesa → Pase de lealtad).
     var loyaltyCardId: String? = nil
     /// % canjeado como premio de lealtad (decimal como texto, "6.00"); nil = sin canje.
     var loyaltyDiscountPct: String? = nil

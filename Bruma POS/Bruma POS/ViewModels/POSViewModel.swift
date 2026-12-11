@@ -465,7 +465,7 @@ class POSViewModel: ObservableObject {
     @Published var showLoyaltyRewardDialog: Bool = false
     @Published var loyaltyRewardMode: String = ""
     @Published var loyaltyRewardDiscountPct: String = ""
-    /// Modal del pase (Menú Admin → Pase de lealtad): cámara + datos del pase.
+    /// Modal del pase (menú de la mesa → Pase de lealtad): cámara + datos del pase.
     /// % del premio "descuento" (se configura en /loyalty del dashboard).
     @Published var loyaltyDiscountSettingPct: Double = 6
     @Published var showLoyaltyPassSheet: Bool = false
@@ -4259,8 +4259,39 @@ class POSViewModel: ObservableObject {
         itemAssignments[ticket, default: [:]][splitKey(item)] = value > 0 ? value : nil
     }
 
-    /// Un toque: lo libre va al ticket activo; si ya está aquí, se quita; si está
-    /// completo en otro, se pasa a este.
+    /// Completo en otro(s) ticket(s): bloqueado aquí hasta confirmar el cambio.
+    func isSplitItemLocked(_ item: CartItem, in ticket: Int) -> Bool {
+        splitRemaining(item) == 0 && splitAssigned(item, to: ticket) == 0
+    }
+
+    /// "Ticket 1" / "Ticket 1 y Ticket 2": dónde está asignado, fuera de `ticket`.
+    func splitLocationLabel(_ item: CartItem, excluding ticket: Int) -> String {
+        (0..<splitTicketCount)
+            .filter { $0 != ticket && splitAssigned(item, to: $0) > 0 }
+            .map { "Ticket \($0 + 1)" }
+            .formatted(.list(type: .and).locale(Locale(identifier: "es_MX")))
+    }
+
+    /// Pasa el renglón completo a `ticket`, quitándolo de donde estuviera.
+    func moveSplitItem(_ item: CartItem, to ticket: Int) {
+        for other in itemAssignments.keys { itemAssignments[other]?[splitKey(item)] = nil }
+        setSplitAssigned(item, to: ticket, quantity: item.quantity)
+    }
+
+    /// Quita un ticket aún no creado; lo que tenía vuelve a "sin asignar".
+    func removeSplitTicket(_ ticket: Int) {
+        guard splitTicketCount > 2, ticket < splitTicketCount else { return }
+        var assignments: [Int: [String: Int]] = [:]
+        for (index, items) in itemAssignments where index != ticket {
+            assignments[index > ticket ? index - 1 : index] = items
+        }
+        itemAssignments = assignments
+        splitTicketCount -= 1
+        if currentPersonIndex > ticket || currentPersonIndex >= splitTicketCount { currentPersonIndex -= 1 }
+    }
+
+    /// Un toque: lo libre va al ticket activo; si ya está aquí, se quita. Lo que
+    /// está en otro ticket no se mueve con un toque (`moveSplitItem`, con aviso).
     func toggleSplitItem(_ item: CartItem) {
         let ticket = currentPersonIndex
         let remaining = splitRemaining(item)
@@ -4268,9 +4299,6 @@ class POSViewModel: ObservableObject {
             setSplitAssigned(item, to: ticket, quantity: splitAssigned(item, to: ticket) + remaining)
         } else if splitAssigned(item, to: ticket) > 0 {
             setSplitAssigned(item, to: ticket, quantity: 0)
-        } else {
-            for other in itemAssignments.keys { itemAssignments[other]?[splitKey(item)] = nil }
-            setSplitAssigned(item, to: ticket, quantity: item.quantity)
         }
     }
 
@@ -5994,7 +6022,7 @@ private extension BuiltSelection {
 
 // MARK: - Pase de lealtad ligado a la orden + canje de premio sobre un platillo
 //
-// El pase se lee en Menú Admin → Pase de lealtad (`LoyaltyPassSheet`) y queda
+// El pase se lee en menú de la mesa → Pase de lealtad (`LoyaltyPassSheet`) y queda
 // ligado a la orden en el servidor (`orders.loyalty_card_id`), así sobrevive a
 // salir de la mesa y suma los sellos al cobrar. El premio se canjea eligiendo
 // un platillo del carrito (`CartAdminAction.reward`): solo los marcados como

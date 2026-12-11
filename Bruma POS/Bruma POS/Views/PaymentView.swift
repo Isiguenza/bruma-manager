@@ -754,7 +754,7 @@ struct PaymentView: View {
 
     // MARK: - Loyalty (dentro del sheet de confirmar)
 
-    /// Solo indicador: el pase ahora se lee en Menú Admin → Pase de lealtad.
+    /// Solo indicador: el pase ahora se lee en menú de la mesa → Pase de lealtad.
     /// Con pase ligado avisa a quién se le suman los sellos; tocarlo abre el
     /// mismo modal del pase.
     @ViewBuilder
