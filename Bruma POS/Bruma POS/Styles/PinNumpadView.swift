@@ -12,6 +12,13 @@ struct PinNumpadView: View {
     let onClear: () -> Void
     let onBackspace: () -> Void
 
+    /// Teclado físico (Magic Keyboard): el numpad toma el foco al aparecer y
+    /// acepta dígitos (fila de números o keypad), Borrar = retroceso y Esc =
+    /// limpiar. Como TODAS las pantallas de PIN usan este componente, ninguna
+    /// necesita código propio para el teclado. Si el foco se va a un campo de
+    /// texto (p. ej. el motivo del reembolso), tocar cualquier tecla lo regresa.
+    @FocusState private var keyboardFocus: Bool
+
     var body: some View {
         VStack(spacing: 12) {
             ForEach(0..<3, id: \.self) { row in
@@ -27,10 +34,38 @@ struct PinNumpadView: View {
                 key("", systemImage: "delete.left", action: onBackspace)
             }
         }
+        .focusable(interactions: .edit)
+        .focused($keyboardFocus)
+        .focusEffectDisabled()
+        .onKeyPress(phases: [.down, .repeat]) { handleHardwareKey($0) }
+        .onAppear {
+            // Un tick después: dentro de sheets/overlays el foco pedido en el
+            // mismo onAppear a veces se pierde.
+            DispatchQueue.main.async { keyboardFocus = true }
+        }
+    }
+
+    private func handleHardwareKey(_ press: KeyPress) -> KeyPress.Result {
+        switch press.key {
+        case .delete, .deleteForward:
+            onBackspace()
+            return .handled
+        case .escape:
+            onClear()
+            return .handled
+        default:
+            break
+        }
+        // Repetición por tecla sostenida solo para borrar, no para dígitos.
+        guard press.phase == .down,
+              let ch = press.characters.first, ch.isASCII, ch.isNumber else { return .ignored }
+        onNumber(String(ch))
+        return .handled
     }
 
     private func key(_ text: String, systemImage: String? = nil, action: (() -> Void)? = nil) -> some View {
         Button {
+            keyboardFocus = true
             if let action { action() } else { onNumber(text) }
         } label: {
             Group {

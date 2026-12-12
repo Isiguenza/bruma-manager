@@ -14,6 +14,26 @@ function formatDateES(dateStr: string): string {
   return `${d} de ${MONTHS_ES[m - 1]} de ${y}`;
 }
 
+const WEEKDAYS_ES = ["domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"];
+
+/** "2026-12-12" → "sábado 12 de diciembre" (para WhatsApp; sin año, se lee mejor). */
+function formatDateWithWeekdayES(dateStr: string): string {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  // UTC para que el día de la semana no dependa de la zona del proceso.
+  const weekday = WEEKDAYS_ES[new Date(Date.UTC(y, m - 1, d)).getUTCDay()];
+  return `${weekday} ${d} de ${MONTHS_ES[m - 1]}`;
+}
+
+/** "14:00:00" / "14:00" → "2:00 pm". Si no se entiende, se regresa tal cual. */
+function formatTime12h(time: string): string {
+  const match = /^(\d{1,2}):(\d{2})/.exec(time || "");
+  if (!match) return time;
+  const h = Number(match[1]);
+  const suffix = h >= 12 ? "pm" : "am";
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return `${h12}:${match[2]} ${suffix}`;
+}
+
 async function sendConfirmationEmail(params: {
   customerName: string;
   customerEmail: string;
@@ -158,6 +178,32 @@ async function sendConfirmationEmail(params: {
   }
 }
 
+/** Componente `header` de la plantilla de reserva. Meta solo admite UN
+ * encabezado y, sea imagen o mapa, se manda en CADA envío (la plantilla no lo
+ * guarda). Imagen (RESERVATION_HEADER_IMAGE_URL, pública, JPG/PNG) gana sobre
+ * ubicación (RESERVATION_LOCATION_LAT/LNG); sin ninguna, no va encabezado. */
+function reservationLocationHeader(): any[] {
+  const imageUrl = process.env.RESERVATION_HEADER_IMAGE_URL?.trim();
+  if (imageUrl) {
+    return [{ type: "header", parameters: [{ type: "image", image: { link: imageUrl } }] }];
+  }
+  const latitude = process.env.RESERVATION_LOCATION_LAT?.trim();
+  const longitude = process.env.RESERVATION_LOCATION_LNG?.trim();
+  if (!latitude || !longitude) return [];
+  return [{
+    type: "header",
+    parameters: [{
+      type: "location",
+      location: {
+        latitude,
+        longitude,
+        name: process.env.RESERVATION_LOCATION_NAME?.trim() || "BRUMA Marisquería",
+        address: process.env.RESERVATION_LOCATION_ADDRESS?.trim() || "",
+      },
+    }],
+  }];
+}
+
 async function sendWhatsAppConfirmation(params: {
   phone: string;
   name: string;
@@ -173,8 +219,13 @@ async function sendWhatsAppConfirmation(params: {
   const { phone, name, date, time, guestCount } = params;
   const normalized   = phone.replace(/\D/g, "");
   const withCountry  = normalized.startsWith("52") ? normalized : `52${normalized}`;
-  const dateDisplay  = formatDateES(date);
-  const firstName    = name.split(" ")[0];
+  // Plantilla `reserva_confirmada_bruma` (ver docs/WHATSAPP_SETUP.md):
+  // {{1}} nombre, {{2}} "sábado 12 de diciembre", {{3}} "2:00 pm", {{4}} personas.
+  // Mismo orden que la plantilla vieja `reservacion_confirmada`, así que
+  // cambiar META_WA_TEMPLATE en el .env basta para pasar de una a otra.
+  const dateDisplay  = formatDateWithWeekdayES(date);
+  const timeDisplay  = formatTime12h(time);
+  const firstName    = (name.trim().split(/\s+/)[0] || name).replace(/^./, (c) => c.toLocaleUpperCase("es-MX"));
 
   try {
     const resp = await fetch(
@@ -191,16 +242,23 @@ async function sendWhatsAppConfirmation(params: {
           type: "template",
           template: {
             name: template,
-            // Las plantillas se crearon con idioma "Spanish" (código `es`), no
-            // "Spanish (MEX)" (`es_MX`) — ver mismo fix en lib/whatsapp.ts.
-            language: { code: "es" },
+            // El idioma debe ser EXACTAMENTE el de la plantilla en Meta: las
+            // de pedidos están en `es`; `reserva_confirmada_bruma` se creó en
+            // Español (MX) → META_WA_TEMPLATE_LANG=es_MX junto con su nombre.
+            language: { code: process.env.META_WA_TEMPLATE_LANG?.trim() || "es" },
             components: [
+              // Encabezado de UBICACIÓN: en Meta es siempre dinámico (la plantilla
+              // no guarda dirección), así que se manda en cada envío. Si la
+              // plantilla tiene ese encabezado y aquí no va, Meta rechaza el
+              // mensaje — por eso las RESERVATION_LOCATION_* van juntas con
+              // el cambio de META_WA_TEMPLATE.
+              ...reservationLocationHeader(),
               {
                 type: "body",
                 parameters: [
                   { type: "text", text: firstName },
                   { type: "text", text: dateDisplay },
-                  { type: "text", text: time },
+                  { type: "text", text: timeDisplay },
                   { type: "text", text: String(guestCount) },
                 ],
               },

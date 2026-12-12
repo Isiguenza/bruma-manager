@@ -336,7 +336,10 @@ disparan al TOCAR (`InstantKeyStyle`, `PrimitiveButtonStyle` con
 `DragGesture(minimumDistance: 0)`), no al soltar, y llevan
 `.contentShape(Rectangle())`: el `glassEffect` no cuenta para hit-testing, así
 que sin eso solo el glifo era tocable y los taps rápidos se perdían. No lo
-regreses a `.buttonStyle(.plain)`.
+regreses a `.buttonStyle(.plain)`. También acepta **teclado físico** (Magic
+Keyboard): toma el foco al aparecer (`focusable(interactions: .edit)` +
+`onKeyPress`); los dígitos teclean, Borrar es retroceso y Esc limpia. Una
+pantalla de PIN nueva que use este componente lo hereda sin hacer nada.
 
 **Gate de caja movido de login a "enviar a cocina":** `handleOpenComanda()`
 ya NO bloquea el login si la caja está cerrada (solo informa via banner) —
@@ -759,11 +762,26 @@ de Stripe, accept/reject) y `orders.ts` (marcar listo/en camino). Guía completa
 de plantillas y variables: `docs/WHATSAPP_SETUP.md`.
 
 Credenciales (env): `META_WA_PHONE_ID`, `META_WA_TOKEN` (las MISMAS que usa
-`reservations.ts` para `reservacion_confirmada` — cambiarlas afecta ambos flujos),
+`reservations.ts` para la confirmación de reserva — cambiarlas afecta ambos flujos;
+el nombre de esa plantilla sale de `META_WA_TEMPLATE`, ver
+`docs/WHATSAPP_SETUP.md` → `reserva_confirmada_bruma`),
 `META_WA_VERIFY_TOKEN` (handshake del webhook). Si falta phone id o token,
 `sendTemplate` hace **no-op silencioso**; el error de Meta queda en logs
 (`❌ WhatsApp error (...)`). El envío es un POST nuestro hacia Meta — el webhook
 NO interviene ahí.
+
+**Gotcha — la plantilla en Meta y el código deben coincidir EXACTO** (nombre,
+idioma `es` vs `es_MX`, número de variables, y si hay encabezado o botón de URL
+dinámica, su parámetro). Cualquier diferencia = Meta rechaza el mensaje completo
+y solo queda un `❌ WhatsApp error` en los logs (que se pierden al reiniciar el
+contenedor). Ya pasó: a `pedido_confirmado`/`pedido_listo` se les aprobó el botón
+de URL dinámica y el código no mandaba el `order.id` → ningún cliente recibía
+"confirmado" ni "listo"; y `META_WA_TEMPLATE=reservacion_confirmada` apuntaba a
+una plantilla que no existe. Para ver qué tiene Meta de verdad:
+`GET /v19.0/{META_WA_BUSINESS_ACCOUNT_ID}/message_templates?fields=name,status,language,components`
+con `META_WA_TOKEN` (correrlo dentro del contenedor del api-server). En el
+servidor el `.env` que usa Docker es `~/bruma-manager/.env` (raíz), no el de
+`api-server/`.
 
 **Auto-respuesta "este chat es solo para avisos":** `handleInboundWhatsApp` en
 `whatsapp.ts`, llamado desde `routes/whatsapp.ts` por cada mensaje ENTRANTE real

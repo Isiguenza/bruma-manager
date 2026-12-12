@@ -103,26 +103,28 @@ export async function notifyOrderReceived(order: NotifiableOrder) {
 /**
  * El POS aceptó el pedido (entra a cocina).
  *
- * NOTA: la plantilla `pedido_confirmado` en Meta todavía NO tiene el botón
- * CTA (solo tiene el BODY) — mandar el componente `button` hace que Meta
- * rechace el mensaje completo. Por eso no se pasa `order.id` aquí. En cuanto
- * agregues el botón "Ir a un sitio web" (URL dinámica) en Meta, vuelve a
- * agregar `, order.id` al final de la llamada de abajo.
+ * La plantilla `pedido_confirmado` en Meta YA tiene el botón "Ir a un sitio
+ * web" con URL dinámica (`…/checkout/confirmacion?orderId={{1}}`), así que el
+ * `order.id` es OBLIGATORIO: sin el componente `button`, Meta rechaza el
+ * mensaje completo (#132000, número de parámetros no coincide). Eso pasó
+ * desde que se aprobó el botón: ningún cliente recibía "confirmado"/"listo".
+ * Para revisar qué tiene cada plantilla en Meta (botones, variables, idioma):
+ * GET /{META_WA_BUSINESS_ACCOUNT_ID}/message_templates.
  */
 export async function notifyOrderConfirmed(order: NotifiableOrder) {
   if (!order.customerPhone) return;
   const eta = order.estimatedReadyMinutes ? clockTimeIn(order.estimatedReadyMinutes) : "pronto";
-  await sendTemplate(order.customerPhone, "pedido_confirmado", [String(order.orderNumber), eta]);
+  await sendTemplate(order.customerPhone, "pedido_confirmado", [String(order.orderNumber), eta], order.id);
 }
 
 /**
  * El pedido está listo (para recoger o para salir a reparto).
- * Mismo caso que `notifyOrderConfirmed`: sin botón CTA por ahora en Meta.
+ * Mismo botón de URL dinámica que `pedido_confirmado`: el `order.id` va siempre.
  */
 export async function notifyOrderReady(order: NotifiableOrder) {
   if (!order.customerPhone) return;
   const where = order.deliveryType === "delivery" ? "para tu repartidor" : "para recoger";
-  await sendTemplate(order.customerPhone, "pedido_listo", [String(order.orderNumber), where]);
+  await sendTemplate(order.customerPhone, "pedido_listo", [String(order.orderNumber), where], order.id);
 }
 
 /** El pedido salió a reparto (solo domicilio). */

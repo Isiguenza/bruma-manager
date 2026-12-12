@@ -115,6 +115,67 @@ falta tocar nada más una vez que el botón quede aprobado en ambas plantillas.
 - **Si les pones otros nombres**, dime cuáles usaste y ajusto el código
   (están en `api-server/src/lib/whatsapp.ts`, son 5 líneas cambiar).
 
+### Reserva confirmada (`reserva_confirmada_bruma`)
+
+Sale al crear una reserva con teléfono, desde el POS **o** desde la web (las dos usan
+`POST /api/reservations` → `sendWhatsAppConfirmation` en `routes/reservations.ts`).
+El nombre NO está fijo en el código: sale de `META_WA_TEMPLATE` en el `.env` del
+api-server (antes `reservacion_confirmada`). Categoría **Utilidad**, idioma **Español** (`es`).
+
+Variables (en este orden, las arma el código):
+
+| Var | Qué es | Ejemplo |
+|---|---|---|
+| `{{1}}` | Primer nombre | `María` |
+| `{{2}}` | Día con fecha | `sábado 12 de diciembre` |
+| `{{3}}` | Hora | `2:00 pm` |
+| `{{4}}` | Número de personas | `5` |
+
+Cuerpo:
+
+```
+¡Hola {{1}}! 🐟 Tu mesa en BRUMA ya está apartada.
+
+📅 {{2}}
+🕑 {{3}}
+👥 {{4}} personas
+
+Te esperamos con todo listo. Tienes 15 minutos de tolerancia: pasado ese tiempo, la mesa se libera para otros comensales.
+
+¿Cambio de planes? Llámanos o escríbenos al 56 3555 5587 y lo ajustamos.
+
+¡Nos vemos en la mesa! 🌊
+```
+
+Pie (opcional): `BRUMA · Marisquería`
+
+Encabezado recomendado: **Imagen** (`WhatsApp · Reserva confirmada · Encabezado` en
+la página Posts de Figma, 1600×836) + botón **Ir a un sitio web** estático
+"📍 Cómo llegar" con el link de Google Maps. La imagen también se manda en cada envío:
+subirla al CDN (R2) y poner `RESERVATION_HEADER_IMAGE_URL=https://cdn.cocinabruma.com.mx/...`
+en el `.env`. Si hay imagen, se ignoran las coordenadas.
+
+Alternativa: encabezado **Ubicación** (mapa). En Meta este encabezado no guarda la dirección:
+`{{Location name}}` / `{{Address}}` y las coordenadas las manda el servidor en cada
+envío desde el `.env` del api-server:
+
+```
+RESERVATION_LOCATION_LAT=19.xxxxxx
+RESERVATION_LOCATION_LNG=-99.xxxxxx
+RESERVATION_LOCATION_NAME=BRUMA Marisquería
+RESERVATION_LOCATION_ADDRESS=Calle 123, Colonia, Ciudad
+```
+
+Si están LAT/LNG, el código agrega el `header` de ubicación; si no, no lo manda. Deben
+cambiarse JUNTO con `META_WA_TEMPLATE`: plantilla con mapa + sin coordenadas (o al
+revés) = Meta rechaza el envío.
+
+Al aprobarse: en `~/bruma-manager/.env` del servidor (el que lee Docker) poner
+`META_WA_TEMPLATE=reserva_confirmada_bruma` y `META_WA_TEMPLATE_LANG=es_MX` (se creó
+en Español MX; el código manda `es` si no se define) y reiniciar el api-server. Mientras no esté aprobada,
+dejar la vieja: con un nombre sin aprobar, Meta rechaza el envío (queda en logs como
+`❌ WhatsApp error`) y el cliente no recibe nada.
+
 ---
 
 ## 4) Dónde quedó enganchado en el código

@@ -47,7 +47,7 @@ struct ReservationsView: View {
     /// vertical y vive adentro de la tarjeta (como un calendario tipo
     /// día/agenda), en vez de forzar a que la página completa crezca hasta
     /// el alto de las 11 horas.
-    private let timelineCardHeight: CGFloat = 520
+    private let timelineMinHeight: CGFloat = 260
 
     private var selectedReservation: Reservation? {
         guard let id = selectedReservationId else { return nil }
@@ -75,12 +75,13 @@ struct ReservationsView: View {
                         .foregroundStyle(Color.white.opacity(0.45))
                         .frame(maxWidth: .infinity)
                         .padding(.top, 60)
+                    Spacer(minLength: 0)
                 } else {
                     timelineRow
                 }
-                Spacer(minLength: 0)
             }
             .padding(20)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
             if vm.loading && vm.reservations.isEmpty {
                 ProgressView("Cargando reservas…").tint(.white).foregroundStyle(.white)
@@ -459,7 +460,11 @@ struct ReservationsView: View {
                 sidePanelCard.frame(width: max(sideWidth, 0))
             }
         }
-        .frame(height: timelineCardHeight)
+        // Alto flexible: ocupa lo que sobre de la pantalla. Con alto fijo (520)
+        // la página medía más que el iPad, el ZStack la centraba y el encabezado
+        // se subía debajo de la tab bar flotante (solo pasaba con reservas, que
+        // es cuando se dibuja el timeline). El timeline scrollea por dentro.
+        .frame(minHeight: timelineMinHeight, maxHeight: .infinity)
     }
 
     /// Eje de horas VERTICAL, como un calendario tipo día/agenda — la
