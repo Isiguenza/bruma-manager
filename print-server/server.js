@@ -1330,8 +1330,10 @@ function sendToKitchenPrinter(content) {
 }
 
 // Comanda de cocina por estación: cada estación sale en su propio ticket con
-// corte, en este orden. Un incluido de paquete sale en el ticket de su platillo
-// padre (la bebida del paquete NO se separa del paquete). Si el payload no trae
+// corte, en este orden. Un incluido de paquete que es de barra (bebida, café o
+// postre) sale en el ticket de SU estación con la leyenda "Paquete: <padre>"
+// — antes iba debajo del platillo en ALIMENTOS y la barra nunca lo veía. Los
+// incluidos de comida (la entrada) siguen con su padre. Si el payload no trae
 // `station` (clientes viejos que imprimen directo), cae a isBeverage.
 const KITCHEN_STATIONS = [
   { key: "bebidas", title: "BEBIDAS" },
@@ -1345,15 +1347,16 @@ function itemStation(item) {
   return item?.isBeverage ? "bebidas" : "alimentos";
 }
 
-/** Agrupa por estación; los hijos de paquete van con su padre. */
+/** Agrupa por estación; un hijo de paquete de barra va a su estación, el resto con su padre. */
 function splitComandaByStation(items) {
   const parents = items.filter((item) => !isPackageChild(item));
   const stationOf = (item) => {
-    if (isPackageChild(item) && item.parentName) {
+    const own = itemStation(item);
+    if (isPackageChild(item) && item.parentName && own === "alimentos") {
       const parent = parents.find((p) => matchesPackageParent(p.name, item.parentName));
       if (parent) return itemStation(parent);
     }
-    return itemStation(item);
+    return own;
   };
   const groups = new Map();
   for (const item of items) {
@@ -1445,7 +1448,13 @@ function buildComandaTicket({ title, tableNumber, orderNumber, customerName, ite
   // El Pase conserva su propio ruteo; esta agrupación solo cambia papel.
   const packageAwareItems = items;
 
-  const appendItem = (item, { packageChild = false } = {}) => {
+  // Un incluido cuyo padre está en otro ticket (la bebida del paquete en
+  // BEBIDAS) se imprime como platillo normal + de qué paquete viene.
+  const parentInTicket = (child) => !!child.parentName && items.some(
+    (p) => !isPackageChild(p) && matchesPackageParent(p.name, child.parentName)
+  );
+
+  const appendItem = (item, { packageChild = false, packageOf = null } = {}) => {
     const childPrefix = packageChild ? "   -> " : "";
     const packageBadge = !packageChild && isPackageParent(item)
       ? ` [${String(item.packageLabel || "PAQUETE").toUpperCase()}]`
@@ -1457,6 +1466,7 @@ function buildComandaTicket({ title, tableNumber, orderNumber, customerName, ite
     content += `${childPrefix}${item.qty}x ${item.name}${packageBadge}\n`;
     content += commands.textSizeNormal;
     content += commands.boldOff;
+    if (packageOf) content += `${detailIndent}(Paquete: ${packageOf})\n`;
 
     if (item.frosting) {
       content += commands.bold;
@@ -1557,7 +1567,12 @@ function buildComandaTicket({ title, tableNumber, orderNumber, customerName, ite
         // so their incoming order is not necessarily adjacent. The helper
         // has already placed each identifiable child under its parent.
         for (const item of courseItems) {
-          appendItem(item, { packageChild: isPackageChild(item) });
+          const child = isPackageChild(item);
+          const withParent = child && parentInTicket(item);
+          appendItem(item, {
+            packageChild: withParent,
+            packageOf: child && !withParent ? item.parentName || null : null,
+          });
         }
       }
 

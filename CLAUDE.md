@@ -225,8 +225,9 @@ El ticket de cuenta/pre-cuenta NO invierte ni prefija.
 categoría; Café también es `is_beverage`, por eso va antes — `isBeverage` →
 `bebidas`, resto → `alimentos`) y `/print-comanda` (`splitComandaByStation`)
 imprime un ticket con corte por estación en ese orden, en un solo envío a la
-impresora. Un incluido de paquete sale en el ticket de su padre (la bebida del
-paquete NO se separa). Sin `station` (clientes que imprimen directo) cae a
+impresora. Un incluido de paquete de barra (bebida/café/postre) sale en el
+ticket de SU estación con "(Paquete: <padre>)"; un incluido de comida (la
+entrada) sale debajo de su padre. Sin `station` (clientes que imprimen directo) cae a
 `isBeverage`. Si solo hay comida, el título sigue siendo "COMANDA". OJO: Bruma POS tiene
 copias client-side de `comandaItemName` (`POSViewModel.swift`) para el flujo
 de pedidos en línea — ahí el prefijo de subcategoría todavía no está.
@@ -1298,6 +1299,15 @@ cuenta (los hijos no son asignables), la cascada de anulación y el rechazo de
 editar un hijo. Si agregas una query nueva sobre `order_items`, pregúntate si
 debe contar hijos.
 
+**Cantidad de un paquete = cantidad de sus incluidos (por unidad).** 2x paquete
+lleva 2x entrada y 2x bebida. Se mantiene en tres lugares: el POS
+(`scalePackageChildren`, llamado desde el "+"/"−" y el borrado parcial del menú
+admin), `prepareOrderItemWrites` (si un hijo llega con menos cantidad que su
+padre, la multiplica: red de seguridad para iPads con build viejo) y
+`PATCH /order-items/:id` (al cambiar la cantidad del padre, escala a sus hijos
+no anulados). Si agregas otro lugar que cambie la cantidad de un padre,
+escala también a los hijos.
+
 **El Pase marca cada componente por separado, a propósito.** Marcar el padre
 **no** marca a los hijos. En `convertOrdersToBatches` el hijo hereda el batch de
 su raíz de forma explícita (`rootId(for:)` sube la cadena), no por coincidencia
@@ -1313,7 +1323,9 @@ impreso, el POS y la web se actualizan **por separado**.
 **Páginas de Figma:** `Page 1` (`0:1`) = menú original con el texto en curvas,
 solo referencia, no tocar. `Menú nuevo` (`6:368`) = el bueno. `Fotos` (`7:224`)
 = fotos sacadas del menú web. `Componentes` (`7:225`) = platillo, logo, íconos,
-QR, anzuelo.
+QR, anzuelo, botón, etiqueta, horario. `Design System` (`39:76`) = documentación
+de la identidad (ver `DESIGN.md`). `Posts` (`43:21`) = posts y stories de IG
+(1080×1350 y 1080×1920, modo Verde).
 
 **Hojas** (frames carta, 816×1056 = 8.5×11" a 96 dpi; márgenes de 52; dos
 columnas de 328 en x=52 y x=436):
@@ -1329,8 +1341,14 @@ columnas de 328 en x=52 y x=436):
 | 7 · Paquetes | `10:371` | Hazlo paquete +$50 |
 | 8 · Bebidas y postres | `8:312` | Bebidas, Prepárala, postres, QR, redes, leyenda de precios |
 
-**Sistema:** variables de color `BRUMA` (Crema `F0EEE1`, Verde profundo
-`004B49`, Turquesa `16BAAE`) y estilos de texto `Menú/*`. Títulos en **Gloock**
+**Sistema:** ver `DESIGN.md` (raíz) y la página `Design System` del archivo.
+Variables: `Primitivos` (ocultos: `verde/900` `004B49`, `crema/100` `F0EEE1`,
+`turquesa/500` `16BAAE`… — antes se llamaban Crema/Verde profundo/Turquesa,
+mismos ids), `Color` semántico con modos **Crema**/**Verde** (usar estos:
+`fondo/*`, `texto/*`, `borde/*`, `accion/*`), `Espaciado` y `Radio`. Las hojas
+del menú siguen ligadas a los primitivos; `Platillo`, `Botón` y `Etiqueta` ya
+usan semánticos (se invierten solos en modo Verde). Estilos de texto `Menú/*`
+(impreso) y `Marca/*` (redes/web/pantallas). Títulos en **Gloock**
 (sustituto gratis de Larken, de Adobe Fonts); lo demás en **Montserrat**,
 incluidos los precios: en Gloock chico el "$" se lee "S". Cada renglón es una
 instancia de `Platillo` (`4:44`), variantes `Precio=Único` y `Precio=Pieza y

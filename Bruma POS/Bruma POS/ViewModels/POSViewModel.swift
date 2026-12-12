@@ -3015,10 +3015,23 @@ class POSViewModel: ObservableObject {
             removeFromCart(at: index)
         } else {
             var item = cart[index]
+            let oldQty = item.quantity
             item.quantity = newQty
             cart[index] = item
+            scalePackageChildren(parentId: item.id, from: oldQty, to: newQty)
             applyPromotions()
             emitCustomerDisplayState()
+        }
+    }
+
+    /// Los incluidos de un paquete van por UNIDAD: 2x paquete = 2 entradas y 2
+    /// bebidas. Antes el "+" solo subía al padre y cocina recibía 2x Camarón con
+    /// 1x entrada y 1x bebida. Llamar en todo lugar que cambie la cantidad de un padre.
+    private func scalePackageChildren(parentId: UUID, from oldQty: Int, to newQty: Int) {
+        guard oldQty != newQty else { return }
+        for i in cart.indices where cart[i].parentLocalId == parentId {
+            let perUnit = max(1, cart[i].quantity / max(oldQty, 1))
+            cart[i].quantity = perUnit * newQty
         }
     }
     
@@ -5743,8 +5756,12 @@ extension POSViewModel {
                         if let index = cart.firstIndex(where: { $0.id == id }) { _ = removeCartGroup(at: index) }
                     } else {
                         let newQty = item.quantity - qtyToRemove
+                        // El servidor escala los incluidos del paquete en el mismo PATCH.
                         _ = try await APIService.shared.updateOrderItemQuantity(itemId: itemId, quantity: newQty, unitPrice: item.unitPrice)
-                        if let index = cart.firstIndex(where: { $0.id == id }) { cart[index].quantity = newQty }
+                        if let index = cart.firstIndex(where: { $0.id == id }) {
+                            cart[index].quantity = newQty
+                            scalePackageChildren(parentId: id, from: item.quantity, to: newQty)
+                        }
                     }
                 } catch {
                     showToast("Error al eliminar \"\(item.productName)\": \(error.localizedDescription)", isError: true)
@@ -5755,6 +5772,7 @@ extension POSViewModel {
                     _ = removeCartGroup(at: index)
                 } else {
                     cart[index].quantity -= qtyToRemove
+                    scalePackageChildren(parentId: id, from: item.quantity, to: cart[index].quantity)
                 }
             }
         }

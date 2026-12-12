@@ -111,6 +111,13 @@ async function prepareOrderItemWrites(orderId: string, items: any[]): Promise<Pr
     const { item, id, parentIndex } = record;
     const isChild = parentIndex !== null;
     const isGuestItem = item.isGuest === true;
+    // Un incluido es por UNIDAD de paquete. Los POS anteriores al fix
+    // mandaban 2x paquete con sus hijos en 1x (el "+" del carrito solo subía al
+    // padre) y cocina preparaba una sola entrada/bebida. Si el hijo trae menos
+    // que su padre, se asume que viene por unidad y se escala.
+    const parentQty = isChild ? Math.max(1, parseInt(records[parentIndex].item.quantity, 10) || 1) : 1;
+    const rawQty = Math.max(1, parseInt(item.quantity, 10) || 1);
+    const quantity = isChild && rawQty < parentQty ? rawQty * parentQty : rawQty;
     const itemSubtotal = isChild
       ? 0
       : isGuestItem
@@ -126,7 +133,7 @@ async function prepareOrderItemWrites(orderId: string, items: any[]): Promise<Pr
       packageLabel: isChild ? null : (item.packageLabel || null),
       productId: item.productId,
       productName: item.productName,
-      quantity: item.quantity,
+      quantity,
       unitPrice: isChild ? "0" : item.unitPrice,
       subtotal: itemSubtotal.toString(),
       notes: item.notes || null,
@@ -2475,6 +2482,23 @@ router.patch("/order-items/:id", async (req, res) => {
       .returning();
 
     console.log("[PATCH /api/order-items/:id] updated=", updated);
+
+    // Los incluidos de un paquete van por unidad: si el padre pasa de 2 a 1,
+    // su entrada y bebida también (los hijos no se editan directo, ver 409).
+    const oldQty = Math.max(1, existing[0].quantity || 1);
+    if (isQuantityChange && finalQty !== oldQty) {
+      const children = await db
+        .select({ id: schema.orderItems.id, quantity: schema.orderItems.quantity })
+        .from(schema.orderItems)
+        .where(and(eq(schema.orderItems.parentItemId, id), eq(schema.orderItems.voided, false)));
+      for (const child of children) {
+        const perUnit = Math.max(1, Math.floor((child.quantity || 1) / oldQty));
+        await db
+          .update(schema.orderItems)
+          .set({ quantity: perUnit * finalQty })
+          .where(eq(schema.orderItems.id, child.id));
+      }
+    }
 
     // Recalc order total
     const allItems = await db
