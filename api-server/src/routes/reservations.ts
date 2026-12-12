@@ -434,6 +434,28 @@ router.post("/reservations/:id/confirm", async (req, res) => {
   }
 });
 
+// DELETE /api/reservations/:id/permanent  →  borra la fila de verdad (botón
+// "Borrar reserva" del POS, para capturas de prueba o errores). Primero
+// deshace las uniones de mesas (table_merges tiene ON DELETE CASCADE, pero
+// unmerge además regresa las mesas a su estado normal).
+router.delete("/reservations/:id/permanent", async (req, res) => {
+  try {
+    const { id } = req.params;
+    await unmergeByReservationId(id);
+    const deleted = await db
+      .delete(schema.reservations)
+      .where(eq(schema.reservations.id, id))
+      .returning({ id: schema.reservations.id });
+    if (!deleted.length) {
+      return res.status(404).json({ error: "Reservación no encontrada" });
+    }
+    res.json({ success: true, id });
+  } catch (error) {
+    console.error("Error deleting reservation permanently:", error);
+    res.status(500).json({ error: "Error al borrar reservación" });
+  }
+});
+
 // DELETE /api/reservations/:id  →  mark as "cancelled"
 router.delete("/reservations/:id", async (req, res) => {
   try {

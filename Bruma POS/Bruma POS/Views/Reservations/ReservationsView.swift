@@ -751,6 +751,8 @@ private struct ReservationFormContent: View {
     @State private var notes: String
     @State private var isSaving = false
     @State private var errorMessage: String?
+    @State private var confirmDelete = false
+    @State private var isDeleting = false
 
     init(vm: ReservationsViewModel, reservation: Reservation?, defaultDate: String, onCancel: @escaping () -> Void) {
         self.vm = vm
@@ -793,9 +795,20 @@ private struct ReservationFormContent: View {
                 groupPanel
                 notesPanel
                 actions
+                if isEditing { deleteButton }
             }
         }
         .onChange(of: reservation?.id) { _, _ in reseed(reservation) }
+        .confirmationDialog(
+            "¿Borrar la reserva de \(reservation?.customerName ?? "")?",
+            isPresented: $confirmDelete,
+            titleVisibility: .visible
+        ) {
+            Button("Borrar reserva", role: .destructive) { deleteReservation() }
+            Button("Cancelar", role: .cancel) {}
+        } message: {
+            Text("Se elimina por completo, no queda como cancelada. No se puede deshacer.")
+        }
         .alert("Revisa la reserva", isPresented: Binding(
             get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } }
         )) { Button("Aceptar", role: .cancel) { errorMessage = nil } } message: {
@@ -995,6 +1008,29 @@ private struct ReservationFormContent: View {
             .disabled(isSaving || customerName.trimmingCharacters(in: .whitespaces).isEmpty)
         }
         .padding(.top, 2)
+    }
+
+    /// Solo al editar, hasta abajo y separado de Guardar para no tocarlo por error.
+    private var deleteButton: some View {
+        Button { confirmDelete = true } label: {
+            Label(isDeleting ? "Borrando…" : "Borrar reserva", systemImage: "trash")
+                .font(.system(size: 14.5, weight: .bold))
+                .frame(maxWidth: .infinity)
+                .frame(height: 46)
+        }
+        .buttonStyle(.flatCapsule(.red))
+        .disabled(isDeleting || isSaving)
+        .padding(.top, 14)
+    }
+
+    private func deleteReservation() {
+        guard let id = reservation?.id else { return }
+        isDeleting = true
+        Task {
+            let ok = await vm.deletePermanently(id: id)
+            isDeleting = false
+            if ok { onCancel() }
+        }
     }
 
     private func save() {

@@ -671,7 +671,10 @@ Google se generan con sharp a partir de esos dos) y `google-logo.png` opcional
 (cuadrado; Google lo recorta en círculo; si no existe se usa
 `cdn.cocinabruma.com.mx/logo.png`). **Temporadas:** carpeta
 `pass-assets/seasons/<nombre>/` con solo los archivos que cambian; lo que falte
-cae al original (`lib/pass-assets.ts`, único lugar que resuelve rutas). La
+cae al original (`lib/pass-assets.ts`, único lugar que resuelve rutas).
+Existen `spooky` (Día de Muertos) y `navidad`; sus fuentes editables están en
+Figma, página "Wallet · Temporadas" (sello 180/90, vacío = mismo sello en
+grises, logo 320×100/160×50 sobre fondo blanco). La
 activa está en `restaurant_settings.wallet_season` (`drizzle/manual_wallet_season.sql`),
 leída con SQL crudo y **fuera del schema de Drizzle a propósito**: si la
 columna faltara, `findFirst()` de esa tabla tumbaría los pedidos en línea.

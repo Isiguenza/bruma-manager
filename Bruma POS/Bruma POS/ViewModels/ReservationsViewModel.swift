@@ -80,6 +80,26 @@ class ReservationsViewModel: ObservableObject {
         }
     }
 
+    /// Borra la reserva de la base (no la cancela): para capturas de prueba o
+    /// errores. `delete(id:)` de arriba solo la marca como cancelada.
+    func deletePermanently(id: String) async -> Bool {
+        do {
+            let url = URL(string: "\(APIService.shared.baseURL)/api/reservations/\(id)/permanent")!
+            var req = URLRequest(url: url)
+            req.httpMethod = "DELETE"
+            let (_, response) = try await URLSession.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                throw APIError.serverError
+            }
+            showToast("Reserva borrada")
+            await loadData()
+            return true
+        } catch {
+            showToast("Error borrando la reserva", isError: true)
+            return false
+        }
+    }
+
     func save(body: [String: Any], editingId: String?) async -> Bool {
         do {
             let urlStr = editingId != nil
