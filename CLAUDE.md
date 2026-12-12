@@ -774,11 +774,15 @@ NO interviene ahí.
 idioma `es` vs `es_MX`, número de variables, y si hay encabezado o botón de URL
 dinámica, su parámetro). Cualquier diferencia = Meta rechaza el mensaje completo
 y solo queda un `❌ WhatsApp error` en los logs (que se pierden al reiniciar el
-contenedor). Ya pasó: a `pedido_confirmado`/`pedido_listo` se les aprobó el botón
-de URL dinámica y el código no mandaba el `order.id` → ningún cliente recibía
-"confirmado" ni "listo"; y `META_WA_TEMPLATE=reservacion_confirmada` apuntaba a
-una plantilla que no existe. Para ver qué tiene Meta de verdad:
-`GET /v19.0/{META_WA_BUSINESS_ACCOUNT_ID}/message_templates?fields=name,status,language,components`
+contenedor). Ya pasó: `pedido_confirmado` existe en `es_MX` y `pedido_listo` en
+`en`, el código mandaba `es` → ningún cliente recibía "confirmado" ni "listo"
+(ahora el idioma por plantilla vive en `TEMPLATE_LANGUAGE` de `lib/whatsapp.ts`).
+**Hay DOS cuentas de WhatsApp Business:** la real **BRUMA `1269476078393489`**
+(número Cocina BRUMA +52 56 5682 0746, el de `META_WA_PHONE_ID`) y una de
+prueba de Meta (`3167787440097024`, "Test WhatsApp Business Account") con copias
+viejas de las plantillas, que es a la que apunta `META_WA_BUSINESS_ACCOUNT_ID` —
+no la uses para diagnosticar. Para ver qué tiene Meta de verdad:
+`GET /v19.0/1269476078393489/message_templates?fields=name,status,language,components`
 con `META_WA_TOKEN` (correrlo dentro del contenedor del api-server). En el
 servidor el `.env` que usa Docker es `~/bruma-manager/.env` (raíz), no el de
 `api-server/`.

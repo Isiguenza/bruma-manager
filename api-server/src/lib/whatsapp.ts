@@ -14,6 +14,22 @@ function normalizePhone(phone: string): string {
  * manda como componente `button` aparte de las variables del cuerpo del
  * mensaje.
  */
+/**
+ * Idioma EXACTO con el que existe cada plantilla en la cuenta real de WhatsApp
+ * Business (BRUMA, 1269476078393489). Si no coincide, Meta responde #132001
+ * "template name does not exist in the translation" y el cliente no recibe nada
+ * — así estuvieron `pedido_confirmado` (creada en Spanish MEX) y `pedido_listo`
+ * (creada en English) desde septiembre. Si recreas una plantilla en otro
+ * idioma, cámbialo aquí.
+ */
+const TEMPLATE_LANGUAGE: Record<string, string> = {
+  pedido_recibido: "es",
+  pedido_confirmado: "es_MX",
+  pedido_listo: "en",
+  pedido_en_camino: "es",
+  pedido_cancelado: "es",
+};
+
 async function sendTemplate(phone: string, template: string, params: string[], buttonUrlParam?: string) {
   const phoneId = process.env.META_WA_PHONE_ID;
   const token = process.env.META_WA_TOKEN;
@@ -45,10 +61,7 @@ async function sendTemplate(phone: string, template: string, params: string[], b
         type: "template",
         template: {
           name: template,
-          // Las plantillas se crearon con idioma "Spanish" (código `es`), no
-          // "Spanish (MEX)" (`es_MX`) — hay que usar el código que Meta
-          // realmente tiene asociado a cada plantilla.
-          language: { code: "es" },
+          language: { code: TEMPLATE_LANGUAGE[template] ?? "es" },
           components,
         },
       }),
@@ -64,9 +77,10 @@ async function sendTemplate(phone: string, template: string, params: string[], b
   }
 }
 
-function money(n: number | string | null | undefined): string {
+/** 1234.5 → "1,234.50" (sin símbolo: la plantilla pone "$" y "MXN"). */
+function amount(n: number | string | null | undefined): string {
   const v = typeof n === "string" ? parseFloat(n) : n ?? 0;
-  return new Intl.NumberFormat("es-MX", { style: "currency", currency: "MXN" }).format(v || 0);
+  return new Intl.NumberFormat("es-MX", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(v || 0);
 }
 
 /** Hora de reloj (America/Mexico_City) dentro de `minutes` a partir de ahora. */
@@ -96,35 +110,31 @@ export async function notifyOrderReceived(order: NotifiableOrder) {
   await sendTemplate(order.customerPhone, "pedido_recibido", [
     order.customerName || "Cliente",
     String(order.orderNumber),
-    money(order.total),
+    // La plantilla ya dice "*${{3}} MXN*": va el número sin "$" ni "MXN".
+    amount(order.total),
   ]);
 }
 
 /**
  * El POS aceptó el pedido (entra a cocina).
  *
- * La plantilla `pedido_confirmado` en Meta YA tiene el botón "Ir a un sitio
- * web" con URL dinámica (`…/checkout/confirmacion?orderId={{1}}`), así que el
- * `order.id` es OBLIGATORIO: sin el componente `button`, Meta rechaza el
- * mensaje completo (#132000, número de parámetros no coincide). Eso pasó
- * desde que se aprobó el botón: ningún cliente recibía "confirmado"/"listo".
- * Para revisar qué tiene cada plantilla en Meta (botones, variables, idioma):
- * GET /{META_WA_BUSINESS_ACCOUNT_ID}/message_templates.
+ * En la cuenta real, `pedido_confirmado` NO tiene botón: si algún día se le
+ * agrega uno de URL dinámica, hay que pasar `order.id` como 4º argumento (sin
+ * él Meta rechaza todo el mensaje, #132000). Para ver qué tiene de verdad cada
+ * plantilla (idioma, botones, variables):
+ * GET /v19.0/1269476078393489/message_templates?fields=name,language,components
  */
 export async function notifyOrderConfirmed(order: NotifiableOrder) {
   if (!order.customerPhone) return;
   const eta = order.estimatedReadyMinutes ? clockTimeIn(order.estimatedReadyMinutes) : "pronto";
-  await sendTemplate(order.customerPhone, "pedido_confirmado", [String(order.orderNumber), eta], order.id);
+  await sendTemplate(order.customerPhone, "pedido_confirmado", [String(order.orderNumber), eta]);
 }
 
-/**
- * El pedido está listo (para recoger o para salir a reparto).
- * Mismo botón de URL dinámica que `pedido_confirmado`: el `order.id` va siempre.
- */
+/** El pedido está listo (para recoger o para salir a reparto). Sin botón. */
 export async function notifyOrderReady(order: NotifiableOrder) {
   if (!order.customerPhone) return;
   const where = order.deliveryType === "delivery" ? "para tu repartidor" : "para recoger";
-  await sendTemplate(order.customerPhone, "pedido_listo", [String(order.orderNumber), where], order.id);
+  await sendTemplate(order.customerPhone, "pedido_listo", [String(order.orderNumber), where]);
 }
 
 /** El pedido salió a reparto (solo domicilio). */
