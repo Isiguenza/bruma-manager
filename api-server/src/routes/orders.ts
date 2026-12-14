@@ -2609,7 +2609,7 @@ router.post("/order-items/batch-unready", async (req, res) => {
 
     await db
       .update(schema.orderItems)
-      .set({ deliveredToTable: false })
+      .set({ deliveredToTable: false, deliveredAt: null })
       .where(inArray(schema.orderItems.id, itemIds));
 
     const items = await db.query.orderItems.findMany({
@@ -2656,6 +2656,8 @@ router.post("/order-items/batch-ready", async (req, res) => {
       .update(schema.orderItems)
       .set({
         deliveredToTable: true,
+        // Si ya estaba entregado se conserva la hora original (re-marcar no la mueve).
+        deliveredAt: sql`COALESCE(${schema.orderItems.deliveredAt}, now())`,
       })
       .where(inArray(schema.orderItems.id, itemIds));
 

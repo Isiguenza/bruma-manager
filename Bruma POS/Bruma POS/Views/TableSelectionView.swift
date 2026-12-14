@@ -79,7 +79,7 @@ struct TableSelectionView: View {
                                             .font(.caption.weight(.bold))
                                             .foregroundColor(.gray)
                                         Spacer()
-                                        Text("\(vm.filteredTables.count) mesas")
+                                        Text("\(cardTables.count) mesas")
                                             .font(.caption2)
                                             .foregroundColor(.gray)
                                     }
@@ -91,9 +91,10 @@ struct TableSelectionView: View {
                                         GridItem(.flexible(), spacing: 10),
                                         GridItem(.flexible(), spacing: 10)
                                     ], spacing: 10) {
-                                        ForEach(vm.filteredTables) { table in
+                                        ForEach(cardTables) { table in
                                             TableCardView(
                                                 table: table,
+                                                mergedMembers: mergedMembers(of: table),
                                                 hasReadyItems: vm.tablesWithReadyItems.contains(table.id),
                                                 hasDraft: vm.tablesWithDraft.contains(table.id),
                                                 currentTime: currentTime,
@@ -161,7 +162,8 @@ struct TableSelectionView: View {
         }
         .sheet(isPresented: $vm.showInitialGuestDialog) {
             InitialGuestCountDialog(vm: vm)
-                .presentationDetents([.height(400)])
+                // Más alto si hay gente en la lista de espera (sale la pregunta).
+                .presentationDetents([.height(400 + WaitlistGuestPicker.extraSheetHeight)])
                 .presentationDragIndicator(.visible)
         }
         .onReceive(timer) { _ in
@@ -218,16 +220,34 @@ struct TableSelectionView: View {
     
     struct InitialGuestCountDialog: View {
         @ObservedObject var vm: POSViewModel
+        /// Grupo de la lista de espera elegido aquí; al Confirmar se marca "Pasó".
+        @State private var waitlistEntryId: String?
+
+        /// Mesas que se están abriendo (unidas = varias).
+        private var openingTableCount: Int {
+            guard let gid = vm.selectedTable?.mergeGroupId else { return 1 }
+            return max(1, vm.tables.filter { $0.mergeGroupId == gid }.count)
+        }
         
+        private var pickedEntry: WaitlistEntry? { WaitlistGuestPicker.entry(waitlistEntryId) }
+
+        /// "Mesas 1+6" si se abre un grupo unido, si no el nombre de la mesa.
+        private func tableLabel(_ table: Table) -> String {
+            guard let gid = table.mergeGroupId else { return table.displayName }
+            let numbers = vm.tables.filter { $0.mergeGroupId == gid }.map(\.number)
+                .sorted { (Int($0) ?? 0) < (Int($1) ?? 0) }
+            return numbers.count > 1 ? "Mesas " + numbers.joined(separator: "+") : table.displayName
+        }
+
         var body: some View {
-            VStack(spacing: 24) {
+            VStack(spacing: 22) {
                 VStack(spacing: 8) {
                     Text("¿Cuántas personas?")
                         .font(.title2.bold())
                         .foregroundColor(.white)
                     
                     if let table = vm.selectedTable {
-                        Text(table.displayName)
+                        Text(tableLabel(table))
                             .font(.subheadline)
                             .foregroundColor(Color(white: 0.6))
                     }
@@ -251,7 +271,7 @@ struct TableSelectionView: View {
                         .frame(minWidth: 100)
                     
                     Button {
-                        if vm.tempGuestCount < 20 {
+                        if vm.tempGuestCount < 25 {
                             vm.tempGuestCount += 1
                         }
                     } label: {
@@ -260,11 +280,19 @@ struct TableSelectionView: View {
                             .foregroundColor(.blue)
                     }
                 }
-                
+
+                WaitlistGuestPicker(tableCount: openingTableCount, selectedEntryId: $waitlistEntryId) { size in
+                    vm.tempGuestCount = size
+                }
+
                 Button {
+                    WaitlistGuestPicker.confirm(waitlistEntryId)
                     vm.confirmInitialGuestCount()
                 } label: {
-                    Text("Confirmar")
+                    // Con un grupo de la lista elegido, el botón dice con quién se sigue.
+                    // No "Sentar": este diálogo sale cuando ya se sentaron y leyeron la carta.
+                    Text(pickedEntry.map { "Continuar con \($0.name)" } ?? "Confirmar")
+                        .lineLimit(1)
                         .font(.headline.bold())
                         .foregroundColor(.white)
                         .frame(maxWidth: .infinity)
@@ -275,7 +303,9 @@ struct TableSelectionView: View {
                         .clipShape(Capsule())
                         .shadow(color: Color.blue.opacity(0.3), radius: 8, y: 4)
                 }
-                .padding(.horizontal, 32)
+                // Con la lista de espera abajo, el botón va del mismo ancho que
+                // sus renglones; sin ella, conserva su margen de siempre.
+                .padding(.horizontal, WaitlistViewModel.shared.waiting.isEmpty ? 32 : 0)
             }
             .padding(32)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -383,6 +413,27 @@ struct TableSelectionView: View {
                     .overlay(Capsule().stroke(Color.white.opacity(0.1), lineWidth: 1))
             }
         }
+    }
+
+    // MARK: - Mesas unidas en Cards
+    // Igual que el mapa (`MergedTableChip`): un grupo unido es UNA sola tarjeta,
+    // la de la mesa principal. Las demás del grupo no se dibujan.
+
+    /// `filteredTables` sin los miembros no-principales de un grupo unido.
+    private var cardTables: [Table] {
+        vm.filteredTables.filter { table in
+            guard let gid = table.mergeGroupId, table.isMergePrimary != true else { return true }
+            return !vm.tables.contains { $0.id == gid }
+        }
+    }
+
+    /// Mesas del grupo de una principal (ella primero, luego por número). Vacío si no está unida.
+    private func mergedMembers(of table: Table) -> [Table] {
+        guard table.isMerged, table.isMergePrimary == true else { return [] }
+        let others = vm.tables
+            .filter { $0.mergeGroupId == table.id && $0.id != table.id }
+            .sorted { (Int($0.number) ?? 0) < (Int($1.number) ?? 0) }
+        return others.isEmpty ? [] : [table] + others
     }
 
     // MARK: - Merge mode banner (shown in both Cards and Mapa while combining tables)
@@ -814,6 +865,9 @@ struct DeliveryCompactCard: View {
 
 struct TableCardView: View {
     let table: Table
+    /// Si es la principal de un grupo unido: todas las mesas del grupo (ella primero).
+    /// La tarjeta se dibuja como una sola mesa "3+4", igual que en el mapa.
+    var mergedMembers: [Table] = []
     let hasReadyItems: Bool
     let hasDraft: Bool
     let currentTime: Date
@@ -830,9 +884,11 @@ struct TableCardView: View {
             ZStack(alignment: .topTrailing) {
                 VStack(spacing: 6) {
                     HStack(spacing: 6) {
-                        Text(table.number)
-                            .font(.system(size: 28, weight: .bold, design: .rounded))
+                        Text(isMergedCard ? mergedMembers.map(\.number).joined(separator: "+") : table.number)
+                            .font(.system(size: isMergedCard ? 24 : 28, weight: .bold, design: .rounded))
                             .foregroundColor(.white)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.6)
                         Spacer()
                         
                         // Hold badge
@@ -924,6 +980,10 @@ struct TableCardView: View {
                                 .font(.caption2.weight(.medium))
                                 .foregroundColor(Table.kitchenStatusColor(activeOrder.status))
                         }
+                    } else if isMergedCard {
+                        Label("Combinadas · \(mergedMembers.reduce(0) { $0 + $1.capacity })p", systemImage: "link")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(.blue)
                     } else {
                         Text(table.name ?? "Mesa")
                             .font(.caption2)
@@ -973,7 +1033,7 @@ struct TableCardView: View {
                     .fill(table.backgroundColor)
                     .overlay(
                         RoundedRectangle(cornerRadius: 12)
-                            .stroke(isSelectedForMerge ? Color.blue : table.borderColor, lineWidth: isSelectedForMerge ? 3 : (hasReadyItems ? 2 : 1))
+                            .stroke(isSelectedForMerge || isMergedCard ? Color.blue : table.borderColor, lineWidth: isSelectedForMerge ? 3 : (hasReadyItems || isMergedCard ? 2 : 1))
                     )
             )
         }
@@ -1009,6 +1069,8 @@ struct TableCardView: View {
         }
     }
     
+    private var isMergedCard: Bool { mergedMembers.count > 1 }
+
     private func kitchenStatusLabel(_ status: String) -> String {
         switch status {
         case "pending": return "Sin enviar"

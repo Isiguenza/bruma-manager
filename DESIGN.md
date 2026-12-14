@@ -272,6 +272,10 @@ editan por propiedades (`setProperties`), sin tocar las capas internas.
 - Etiquetas o listas decorativas para explicar reglas. El dueño ya las probó y
   prefiere texto.
 - Fotos de stock.
+- Versalitas de relleno encima del título ("TARJETA DE LEALTAD" sobre "¡Nos
+  encanta tenerte de vuelta!"). Solo van cuando dan un dato que el título no
+  trae, como la fecha en "A partir del 15 de enero". Si repiten lo que ya dice
+  el título o la pieza, sobran.
 
 ---
 

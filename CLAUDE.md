@@ -228,9 +228,14 @@ imprime un ticket con corte por estación en ese orden, en un solo envío a la
 impresora. Un incluido de paquete de barra (bebida/café/postre) sale en el
 ticket de SU estación con "(Paquete: <padre>)"; un incluido de comida (la
 entrada) sale debajo de su padre. Sin `station` (clientes que imprimen directo) cae a
-`isBeverage`. Si solo hay comida, el título sigue siendo "COMANDA". OJO: Bruma POS tiene
-copias client-side de `comandaItemName` (`POSViewModel.swift`) para el flujo
-de pedidos en línea — ahí el prefijo de subcategoría todavía no está.
+`isBeverage`. Si solo hay comida, el título sigue siendo "COMANDA". Pie de la
+comanda = fecha + hora de CDMX ("14/12/2026 · 12:35 a.m.").
+**El POS (iPad/Mobile) NO imprime comandas: solo el api-server.** Bruma POS
+mandaba además su propia copia directo al print-server al enviar a cocina y al
+aceptar un pedido en línea → comanda DOBLE, y en la copia del iPad la bebida de un
+paquete caía en el ticket de cocina (el iPad no sabe qué incluidos son bebida ni
+manda `station`; eso lo resuelve el server con la categoría). Se quitó. Si falla
+la impresión: reintentos del server + "Reimprimir" del Pase / `reprint-comanda`.
 
 ## Compilar/verificar la app de iOS
 
@@ -322,6 +327,51 @@ silencio. Mismo patrón aplica a las queries de caja/reportes: existen
 copias espejo entre `api-server/src/routes/cash-register.ts` y
 `app/api/cash-register/[id]/{corte,close}/route.ts` — un filtro nuevo (como
 `is_practice`) hay que replicarlo en ambos lados.
+
+## Lista de espera (Bruma POS iPad)
+
+Tab "Espera" (`Views/Waitlist/`, `ViewModels/WaitlistViewModel.swift`, solo target
+POS), visible para cualquier rol, **tag 5** (las admin son 2–4: el
+`onChange(of: employeeRole)` de `MainTabView` solo saca de 2...4). Tabla
+`waitlist_entries` + `order_items.delivered_at` + `restaurant_settings.waitlist_cleaning_min`,
+todo en `drizzle/manual_waitlist.sql` (correr ANTES de desplegar: api-server y
+dashboard leen todas las columnas de `order_items`). Rutas `routes/waitlist.ts`.
+El VM es `WaitlistViewModel.shared` (no `APIService`, que es compartido con Mobile),
+optimista (ids `local-…`), sync por socket `waitlist:updated` → `NotificationCenter`.
+
+**Estimado = MÍNIMO aproximado, nunca exacto** (decisión del dueño). Todo el cálculo
+vive en `api-server/src/lib/waitlistEstimate.ts`; el iPad solo lo muestra (redondeado
+hacia abajo a 5 min). Fuente de verdad: lo que lleva cada mesa vs. el **p25** histórico
+(entra la orden → venta en caja, 60 días, por personas) + minutos de limpieza (Ajustes
+del iPad, global, default 5). Mesa pasada de su tiempo = solo limpieza. El Pase
+(`delivered_at`, lo ponen `batch-ready`/`batch-unready`) **solo ajusta** ±10 min y se
+activa solo cuando hay ≥20 órdenes con todo marcado. "Pasó" de la lista **nunca entra
+al cálculo** (se les olvida marcarlo): solo a métricas, y solo si es `reliable` (hay una
+orden de mesa abierta de −10 a +20 min de esa hora). Mesas por grupo (6 mesas de 4):
+1–5 = 1, 6–10 = 2, 11–15 = 3, 16–25 = 4; más de 25 no se recibe — la regla está dos
+veces: `tablesNeeded` (TS) y `WaitlistViewModel.tablesNeeded` (Swift).
+Recordatorio de "Pasó": dentro del diálogo "¿Cuántas personas?" al abrir mesa libre
+(`WaitlistGuestPicker`; elegir el grupo llena las personas y al Confirmar marca Pasó).
+Un banner encima no sirve: ese diálogo es `.sheet` y lo tapa.
+**Gotcha de hojas nativas en iPad (iOS 26):** una `.sheet` de más de ~640 pt de alto
+cambia de material y el vidrio sale verdoso/plano (medido: 490/570/610 = vidrio gris
+`(17,18,20)`; ~664 = verde `(20,25,18)`, con el mismo contenido). No es un tint del
+código. Por eso esa hoja tiene tope `WaitlistGuestPicker.maxTotalSheetHeight` (600);
+las hojas con detent `.large` se ven así siempre. Tampoco metas rellenos de color
+fuerte grandes dentro de una hoja de vidrio.
+El botón "entregado" del POS (`PATCH /orders/:id/items/:itemId/deliver`) escribe
+columnas que no existen (`status`, `deliveredAt` viejo): no guarda nada y no alimenta
+el estimado; solo el Pase lo hace.
+
+**Barra arriba del teclado (tab Espera):** es propia (`keyboardBar` en un `.overlay`),
+NO `.toolbar(placement: .keyboard)` — esa la pega el sistema a las teclas y un
+padding solo la engorda. Se coloca con coordenadas de pantalla (borde de arriba del
+teclado − 12 pt). Tiene que ser overlay: como hijo del `ZStack` recorría la página
+hacia arriba. Solo aparece si el teclado en pantalla mide > 200 pt (con teclado
+físico no sale) y al bajar el teclado se suelta el foco.
+
+**Mesas unidas en Cards = una tarjeta** (`TableSelectionView.cardTables` /
+`mergedMembers`), igual que `MergedTableChip` en el mapa.
 
 ## Login, numpad compartido, gate de caja y auto-relock (Bruma POS/Mobile)
 
@@ -475,6 +525,13 @@ producto/variante en el momento (`sourceCategoryId` queda solo como
 trazabilidad/agrupación visual, nunca se lee para el cálculo). Si después se
 agrega un producto nuevo a esa categoría, NO aparece solo — hay que tocar
 "Resincronizar categoría" en el detalle del proveedor.
+
+**Qué día cuenta una venta para el proveedor:** la fecha de apertura de la orden,
+EXCEPTO cuentas de empleado (`source='employee'`), que cuentan el día en que se
+**pagaron** (primera venta `sale` en `cash_register_transactions`; `orders` no
+tiene `paid_at`). Esas cuentas se quedan abiertas días/semanas (hay una de 42) y
+con la fecha de apertura su consumo caía en periodos viejos. Solo cuentan órdenes
+cobradas; no depende de que la caja esté cerrada.
 
 **Rangos de fecha = días de CDMX.** `calculateSupplierTotals` recibe
 `"YYYY-MM-DD"` y los convierte con `cdmxDayStart/cdmxDayEnd` (`lib/time.ts`).
@@ -856,6 +913,13 @@ que los ecos de la mesa abierta se ignoren mientras este dispositivo manda items
 (`handleSendToKitchen` y `handleCheckout`). Si agregas otro flujo que llame
 `addItemsToOrder`/`createOrder`, préndelo también y empareja ids con
 `claimServerItems`.
+
+**Tarjetas de "Órdenes" (para llevar/delivery) = orden fijo por `orderNumber`.**
+`GET /api/orders` no ordena y `separateDeliveryOrders` agrupaba en un `Dictionary`
+y lo recorría: el orden cambiaba en cada refresh/evento de socket y las tarjetas
+brincaban justo al tocarlas. Ahora ordena por `(orderNumber, id)` y agrupa
+conservando la primera aparición. Cualquier lista que el mesero toque: nunca
+salgas de un `Dictionary` sin ordenar.
 
 **Chips del mapa de mesas (`TableMapView.swift`) NUNCA deben tomar el `vm`
 completo.** `TableMapChip`/`MergedTableChip` reciben solo el `Table` (o los
@@ -1350,7 +1414,15 @@ solo referencia, no tocar. `Menú nuevo` (`6:368`) = el bueno. `Fotos` (`7:224`)
 = fotos sacadas del menú web. `Componentes` (`7:225`) = platillo, logo, íconos,
 QR, anzuelo, botón, etiqueta, horario. `Design System` (`39:76`) = documentación
 de la identidad (ver `DESIGN.md`). `Posts` (`43:21`) = posts y stories de IG
-(1080×1350 y 1080×1920, modo Verde).
+(1080×1350 y 1080×1920, modo Verde). `Web · Mobile` (`92:2`) = rediseño
+mobile first (390 px) de la web pública: pedido en línea (menú → platillo →
+carrito → checkout → seguimiento), lealtad y reservar; abajo, la misma versión en
+escritorio (1440 px: carrito fijo a la derecha del menú, platillo en modal).
+Reservar usa calendario mensual, no una tira de días. Fila "Landing" = la home
+(móvil y escritorio): sin la sección "Journey" de la web actual (pescadores,
+brasas de roble: textos no confirmados por el dueño). Patrón: hero verde con
+línea y anzuelo + hoja crema con esquinas de 28 que se monta encima
+(`itemSpacing` −28). Es diseño, todavía no está en el código de `bruma-nextjs`.
 
 **Hojas** (frames carta, 816×1056 = 8.5×11" a 96 dpi; márgenes de 52; dos
 columnas de 328 en x=52 y x=436):
@@ -1358,13 +1430,13 @@ columnas de 328 en x=52 y x=436):
 | Hoja | Nodo | Contenido |
 |---|---|---|
 | 1 · Portada | `4:76` | Fondo verde, línea de pesca, pez del logo, BRUMA |
-| 2 · Entradas | `5:2` | Empanadas, tostadas, quesadillas, Para picar (roca, chicharrón de atún) |
-| 3 · Fríos | `5:110` | Aguachile, ceviches, cocteles |
-| 4 · Plato fuerte | `5:235` | Camarones, especiales |
+| 2 · Entradas | `5:2` | Empanadas, tostadas (incl. atún), quesadillas, Para picar (roca, carnitas de atún) |
+| 3 · Fríos | `5:110` | Aguachile, De la casa (Ceviche Culichi), ceviches, cocteles |
+| 4 · Plato fuerte | `5:235` | Camarones, Para el antojo (sincronizada), No es del mar (tenders, ensaladas) |
 | 5 · Pescados y caldos | `10:330` | Filetes, pescaditos, caldos |
 | 6 · Tacos y extras | `8:225` | Tacos, órdenes y extras |
 | 7 · Paquetes | `10:371` | Hazlo paquete +$50 |
-| 8 · Bebidas y postres | `8:312` | Bebidas, Prepárala, postres, QR, redes, leyenda de precios |
+| 8 · Bebidas y postres | `8:312` | Bebidas, Prepárala, Salsas de la casa, postres, QR, redes, leyenda de precios |
 
 **Sistema:** ver `DESIGN.md` (raíz) y la página `Design System` del archivo.
 Variables: `Primitivos` (ocultos: `verde/900` `004B49`, `crema/100` `F0EEE1`,
@@ -1402,18 +1474,24 @@ con limón y sal +$5; preparado con chamoy y chilito en polvo +$10. Los dos
 preparados cuestan lo mismo fuera de paquete (sección "Prepárala").
 
 **Pendiente (al 4 de diciembre de 2026; borrar lo que se vaya resolviendo):**
-- Precios en $0: chicharrón de atún, filete de pescado, pescado empapelado,
-  clamato tradicional, clamato mineral.
+- Ceviche Culichi (hoja 3, sección provisional "De la casa"): precio $000 y
+  confirmar descripción (solo se sabe: clamato y salsas negras).
+- No es del mar (hoja 4): faltan precios de Ensalada de la casa y Ensalada
+  Brisa (lechuga, mango, fresa, pechuga, ajonjolí garapiñado). Hoja 6: faltan precios
+  del Extra de pollo y del Extra de aderezo (miel mostaza); hoja 8: precios de las
+  tres Salsas de la casa. Ninguno está dado de alta en el POS.
+- Precio de la tostada de atún ($000); tampoco está dada de alta en el POS.
+- Precios en $0: carnitas de atún (antes "chicharrón de atún"), filete de pescado, pescado empapelado.
 - Foto del pescado empapelado: reemplazar el frame `Foto pendiente · Pescado
   empapelado` de la hoja 5.
-- Confirmar textos que no dio el dueño: descripción del chicharrón de atún
-  (inventada, genérica) y del caldo de camarón pelado (venía cortada).
+- Confirmar textos que no dio el dueño: descripción de las carnitas de atún
+  (inventada, genérica; ya dice que llevan guacamole) y del caldo de camarón pelado (venía cortada).
 - Confirmar que los clamatos son dos: tradicional (limón y sal) y mineral (agua
   mineral, jugo de limón y sal).
 - Impreso ≠ sistema: camarones roca $169 vs $186; taco de camarón $80/$220 y
   tortilla de harina vs $85/$218 y maíz.
-- Decidir si entran los cafés y el consomé de camarón ($75): están en el
-  sistema y no en el impreso.
+- Decidir si entran los cafés: están en el sistema y no en el impreso (el
+  consomé de camarón $75 ya entró en Caldos).
 - Dar de alta en POS/web los platillos nuevos, quitar camarones en crema
   chipotle, renombrar "Pescaditos Pqt" a "Pescaditos con guarnición" y revisar
   que el flujo "Paquete" cobre estas reglas. No se tocó nada de eso.

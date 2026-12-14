@@ -102,6 +102,14 @@ struct SettingsView: View {
                     }
                     .padding(.horizontal, 20)
                     
+                    // MARK: - Lista de espera Section
+                    sectionHeader("Lista de espera")
+
+                    glassCard {
+                        WaitlistCleaningSetting()
+                    }
+                    .padding(.horizontal, 20)
+
                     // MARK: - Dispositivos Section
                     sectionHeader("Dispositivos")
                     

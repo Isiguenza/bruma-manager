@@ -1612,7 +1612,10 @@ app.post('/print-comanda', async (req, res) => {
     }
 
     const now = new Date();
-    const timeStr = now.toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit", timeZone: "America/Mexico_City" });
+    // Fecha + hora al pie de la comanda ("14/12/2026 · 13:05"). "·" es 0xB7,
+    // seguro en WPC1252 (ver nota de caracteres de la impresora).
+    const dateStr = now.toLocaleDateString("es-MX", { day: "2-digit", month: "2-digit", year: "numeric", timeZone: "America/Mexico_City" });
+    const timeStr = `${dateStr} · ${now.toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit", timeZone: "America/Mexico_City" })}`;
 
     // Cocina prepara el paquete como un bloque: fuerte, entrada y bebida.
     // El Pase conserva su propio ruteo; esta agrupación solo cambia papel.

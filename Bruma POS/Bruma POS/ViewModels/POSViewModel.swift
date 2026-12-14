@@ -1918,17 +1918,26 @@ class POSViewModel: ObservableObject {
         var regular: [Order] = []
         var platform: [Order] = []
         
-        // Exclude employee orders from delivery list
-        let filtered = orders.filter { $0.source != "employee" }
+        // Exclude employee orders from delivery list. Orden FIJO por llegada
+        // (orderNumber sale de una secuencia; el id desempata): el API no ordena
+        // y antes se recorría un Dictionary, cuyo orden cambia en cada refresh —
+        // las tarjetas de "Órdenes" brincaban de lugar justo cuando el mesero
+        // iba a tocar una. La más vieja queda a la izquierda, las nuevas al final.
+        let filtered = orders
+            .filter { $0.source != "employee" }
+            .sorted { ($0.orderNumber, $0.id) < ($1.orderNumber, $1.id) }
         
-        // Group by customerName to merge related orders
+        // Group by customerName to merge related orders (conservando el orden
+        // de la primera aparición de cada grupo).
         var grouped: [String: [Order]] = [:]
+        var groupOrder: [String] = []
         for order in filtered {
             let key = order.customerName ?? "Delivery_\(order.id)"
+            if grouped[key] == nil { groupOrder.append(key) }
             grouped[key, default: []].append(order)
         }
         
-        for (_, orders) in grouped {
+        for orders in groupOrder.compactMap({ grouped[$0] }) {
             guard let first = orders.first else { continue }
             if first.isPlatformDelivery {
                 // Merge items from multiple platform orders into one
@@ -3578,8 +3587,10 @@ class POSViewModel: ObservableObject {
         guard let order = incomingOnlineOrder else { return }
         Task {
             do {
+                // La comanda la imprime el api-server al aceptar (printKitchenComanda).
+                // El iPad ya NO imprime su propia copia: salía doble, y la suya no
+                // sabe qué incluidos son bebida (las metía en el ticket de cocina).
                 try await APIService.shared.acceptOnlineOrder(orderId: order.id, estimatedReadyMinutes: estimatedReadyMinutes)
-                await printOnlineComanda(order)   // imprime la comanda al aceptar
                 showToast("Pedido aceptado — enviado a cocina")
             } catch {
                 showToast("Error al aceptar el pedido", isError: true)
@@ -3589,47 +3600,6 @@ class POSViewModel: ObservableObject {
         }
     }
 
-    /// Imprime la comanda de un pedido en línea (se llama al aceptarlo en la
-    /// pantalla verde). Reusa el print-server vía PrintService.
-    private func printOnlineComanda(_ order: Order) async {
-        let comandaItems: [[String: Any]] = (order.items ?? []).map { item in
-            var dict: [String: Any] = [
-                "name": comandaItemName(item.productName),
-                "qty": item.quantity,
-                "seat": item.seat ?? "C",
-                "course": item.course ?? 1,
-            ]
-            if let n = item.notes, !n.isEmpty { dict["notes"] = n }
-            if let f = item.frostingName { dict["frosting"] = f }
-            if let t = item.dryToppingName { dict["topping"] = t }
-            if let e = item.extraName { dict["extra"] = e }
-            if let cm = item.customModifiers,
-               let data = cm.data(using: .utf8),
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                var flowSelections: [[String: Any]] = []
-                for (_, value) in json {
-                    if let stepData = value as? [String: Any],
-                       let stepName = stepData["stepName"] as? String,
-                       let options = stepData["options"] as? [[String: Any]] {
-                        for opt in options where opt["name"] is String {
-                            flowSelections.append(["stepName": stepName, "name": opt["name"] as! String])
-                        }
-                    }
-                }
-                if !flowSelections.isEmpty { dict["flowSteps"] = flowSelections }
-            }
-            return dict
-        }
-
-        await PrintService.shared.printComanda(
-            tableNumber: nil,
-            orderNumber: String(order.orderNumber),
-            customerName: order.customerName,
-            items: comandaItems,
-            isDelivery: order.deliveryType == "delivery",
-            guestCount: 1
-        )
-    }
 
     func rejectOnlineOrder(reason: String) {
         guard let order = incomingOnlineOrder else { return }
@@ -3718,7 +3688,7 @@ class POSViewModel: ObservableObject {
                         tableTickets?[index] = updated
                     }
 
-                    await printComanda(items: unsentItems, orderId: orderId)
+                    // Comanda: la imprime el api-server en POST /orders/:id/items.
                 } else {
                     // Create new order
                     print("🔥 Creating NEW order - tableId=\(selectedTable?.id ?? "nil")")
@@ -3759,7 +3729,7 @@ class POSViewModel: ObservableObject {
                         !item.sentToKitchen && (course == nil || item.course == course)
                     }
 
-                    await printComanda(items: unsentItems, orderId: order.id)
+                    // Comanda: la imprime el api-server en POST /api/orders.
                 }
 
                 let scopeLabel = course.map { "Tiempo \($0)" } ?? "cocina"
@@ -3940,70 +3910,6 @@ class POSViewModel: ObservableObject {
         return mods
     }
 
-    /// Solo para la comanda de cocina: invierte "Producto - Variante" a
-    /// "Variante - Producto" (p.ej. "Pescaditos fritos - Orden" → "Orden -
-    /// Pescaditos fritos") — en cocina se lee primero el tamaño/variante, no
-    /// el nombre del platillo. El ticket de cuenta y el pre-ticket NO usan
-    /// esto, mantienen el orden normal "Producto - Variante".
-    private func comandaItemName(_ productName: String) -> String {
-        let components = productName.split(separator: " - ", maxSplits: 1)
-        guard components.count == 2 else { return productName }
-        return "\(components[1]) - \(components[0])"
-    }
-
-    private func printComanda(items: [CartItem], orderId: String) async {
-        print("🖨️ printComanda called — orderId=\(orderId) items=\(items.count) printServerURL=\(APIService.shared.printServerURL)")
-        // Group items for comanda (ad-hoc "cuenta general" charges aren't kitchen items)
-        let comandaItems: [[String: Any]] = items.filter { $0.productId != POSConstants.customModifierProductId }.map { item in
-            var dict: [String: Any] = [
-                "name": comandaItemName(item.productName),
-                "qty": item.quantity,
-                "seat": item.seat,
-                "course": item.course
-            ]
-            if !item.notes.isEmpty { dict["notes"] = item.notes }
-            if let f = item.frostingName { dict["frosting"] = f }
-            if let t = item.dryToppingName { dict["topping"] = t }
-            if let e = item.extraName { dict["extra"] = e }
-            // Include flow steps (category, products, custom) in kitchen ticket
-            if let cm = item.customModifiers,
-               let data = cm.data(using: .utf8),
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                var flowSelections: [[String: Any]] = []
-                for (_, value) in json {
-                    if let stepData = value as? [String: Any],
-                       let stepName = stepData["stepName"] as? String,
-                       let options = stepData["options"] as? [[String: Any]] {
-                        for opt in options {
-                            if let optName = opt["name"] as? String {
-                                flowSelections.append([
-                                    "stepName": stepName,
-                                    "name": optName
-                                ])
-                            }
-                        }
-                    }
-                }
-                if !flowSelections.isEmpty {
-                    dict["flowSteps"] = flowSelections
-                }
-            }
-            dict["isBeverage"] = item.isBeverage
-            return dict
-        }
-        
-        await PrintService.shared.printComanda(
-            tableNumber: selectedTable?.number,
-            // "?" en vez de un fragmento de UUID si currentOrderNumber
-            // faltara — un número falso-pero-plausible es peor que uno que
-            // claramente avisa que algo está mal.
-            orderNumber: currentOrderNumber.map { String($0) } ?? "?",
-            customerName: customerName.isEmpty ? nil : customerName,
-            items: comandaItems,
-            isDelivery: selectedTable == nil,
-            guestCount: guestCount
-        )
-    }
     
     // MARK: - Checkout / Payment
     

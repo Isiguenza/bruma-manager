@@ -1,6 +1,6 @@
 import { db } from "@/lib/db";
 import { orderItems, orders, supplierItems } from "@/lib/db/schema";
-import { and, eq, gte, isNull, lte, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import type { SupplierCalculationLine } from "@/lib/types";
 import { cdmxDayStart, cdmxDayEnd } from "@/lib/time";
 
@@ -38,6 +38,20 @@ export async function calculateSupplierTotals(params: {
   // último día a las 5:59 pm y dejaba fuera la cena.
   const from = cdmxDayStart(dateFrom);
   const to = cdmxDayEnd(dateTo);
+
+  // Día que cuenta para el proveedor:
+  //  · cuenta de EMPLEADO → cuando se PAGÓ (primera venta en caja de esa orden).
+  //    Esas cuentas se quedan abiertas días; con la fecha de apertura, un postre
+  //    pedido hoy caía en un periodo viejo (quizá ya pagado al proveedor).
+  //  · todo lo demás → cuando se abrió la orden (como siempre).
+  // `orders` no tiene paid_at; las 71 cuentas de empleado pagadas revisadas
+  // tienen su venta `sale` en cash_register_transactions.
+  // Las fechas van como ISO UTC y se castean a timestamp: la DB guarda UTC sin zona.
+  const saleDay = sql`CASE WHEN ${orders.source} = 'employee'
+      THEN (SELECT MIN(t.created_at) FROM cash_register_transactions t
+            WHERE t.order_id = ${orders.id} AND t.type = 'sale')
+      ELSE ${orders.createdAt} END`;
+  const inRange = sql`${saleDay} BETWEEN ${from.toISOString()}::timestamp AND ${to.toISOString()}::timestamp`;
 
   const items = await db.query.supplierItems.findMany({
     where: supplierId
@@ -80,8 +94,7 @@ export async function calculateSupplierTotals(params: {
           eq(orderItems.voided, false),
           eq(orders.paymentStatus, "paid"),
           eq(orders.isPractice, false),
-          gte(orders.createdAt, from),
-          lte(orders.createdAt, to),
+          inRange,
           nameFilter,
           parentItemFilter
         )

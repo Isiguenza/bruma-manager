@@ -232,3 +232,9 @@ export function emitFlowsUpdated() {
   io.to("room:bar").emit("flows:updated", {});
   console.log("📡 Emitted flows:updated");
 }
+
+export function emitWaitlistUpdated() {
+  if (!io) return;
+  io.to("room:pos").emit("waitlist:updated", {});
+  console.log("📡 Emitted waitlist:updated");
+}

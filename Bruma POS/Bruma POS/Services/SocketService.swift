@@ -219,6 +219,12 @@ class SocketService: ObservableObject {
             print("🧭 flows:updated received")
             self?.onFlowsUpdated?()
         }
+
+        // Lista de espera (tab del iPad). Por NotificationCenter y no un
+        // callback: el VM vive en la vista, no en POSViewModel.
+        socket?.on("waitlist:updated") { _, _ in
+            NotificationCenter.default.post(name: Notification.Name("waitlistUpdated"), object: nil)
+        }
     }
     
     private func joinRooms() {

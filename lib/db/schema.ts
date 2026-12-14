@@ -486,6 +486,7 @@ export const orderItems = pgTable("order_items", {
   seat: varchar("seat", { length: 10 }), // Seat assignment: "A1", "A2", ... or "C" for shared/center
   course: integer("course").notNull().default(1), // Tiempo/curso: 1, 2, 3...
   deliveredToTable: boolean("delivered_to_table").notNull().default(false), // Track if item was delivered to table
+  deliveredAt: timestamp("delivered_at"), // Cuándo lo marcó el Pase (estimado de espera). SQL: drizzle/manual_waitlist.sql
   voided: boolean("voided").notNull().default(false),
   voidReason: text("void_reason"),
   voidedBy: uuid("voided_by").references(() => userProfiles.id),
@@ -1343,6 +1344,21 @@ export const expenses = pgTable("expenses", {
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 });
+
+// Lista de espera del POS (tab "Espera"). status: waiting | seated | left.
+// Tiempo de espera = resolvedAt - createdAt (solo seated). SQL: drizzle/manual_waitlist.sql
+export const waitlistEntries = pgTable("waitlist_entries", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  name: varchar("name", { length: 120 }).notNull(),
+  partySize: integer("party_size").notNull(),
+  notes: text("notes"),
+  status: varchar("status", { length: 16 }).notNull().default("waiting"),
+  createdBy: varchar("created_by", { length: 120 }),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  resolvedAt: timestamp("resolved_at"),
+  estimatedMin: integer("estimated_min"), // mínimo que se le dijo al anotarlo
+});
+
 
 // Encuesta de satisfacción pública (cocinabruma.com.mx/encuesta). El QR del
 // ticket de cuenta trae ?o=<orderNumber>; order_id se resuelve en el servidor

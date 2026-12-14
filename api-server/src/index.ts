@@ -83,6 +83,7 @@ import paymentMethodsRouter from "./routes/payment-methods";
 import internalRouter from "./routes/internal";
 import expensesRouter from "./routes/expenses";
 import surveysRouter from "./routes/surveys";
+import waitlistRouter from "./routes/waitlist";
 
 app.use("/api", authRouter);
 app.use("/api", onlineOrdersRouter);
@@ -106,6 +107,7 @@ app.use("/api", quickNotesRouter);
 app.use("/api", mapFixturesRouter);
 app.use("/api", expensesRouter);
 app.use("/api", surveysRouter);
+app.use("/api", waitlistRouter);
 app.use("/internal", internalRouter);
 
 // Open cash drawer — proxy to print server
