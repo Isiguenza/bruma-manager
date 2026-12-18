@@ -21,6 +21,13 @@ final class OrdersViewModel: ObservableObject {
     @Published private(set) var reprintingTicketId: String?
     @Published private(set) var toast: PassToast?
     @Published private(set) var hasLoaded = false
+    /// Sin respuesta de ningún servidor: el tablero se queda como estaba y las
+    /// marcas se guardan en cola.
+    @Published private(set) var isOffline = false
+    /// Platillos con una marca guardada en el iPad que todavía no llega al servidor.
+    @Published private(set) var queuedItemIds: Set<String> = []
+    /// Usando el servidor del restaurante (red local) porque el público no responde.
+    @Published private(set) var usingLocalServer = false
 
     /// all | food | beverages
     var viewMode: String = "all" {
@@ -79,11 +86,70 @@ final class OrdersViewModel: ObservableObject {
     private var pruneTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
     private let soundPlayer = SoundPlayer.shared
+    private var cancellables: Set<AnyCancellable> = []
+
+    /// Marca de entregado que no pudo llegar al servidor por falta de red. Se
+    /// guarda en disco (sobrevive a cerrar la app) y se manda en orden al volver.
+    private struct QueuedMark: Codable {
+        let itemIds: [String]
+        let delivered: Bool
+    }
+    private static let queueKey = "passQueuedMarks"
+    private var queue: [QueuedMark] = [] {
+        didSet {
+            if let data = try? JSONEncoder().encode(queue) {
+                UserDefaults.standard.set(data, forKey: Self.queueKey)
+            }
+            queuedItemIds = Set(queue.flatMap(\.itemIds))
+        }
+    }
+    private var isFlushing = false
 
     init() {
+        restoreQueue()
         setupSocketCallbacks()
+        observeSettingsAndServer()
         startTimers()
+        PassSettingsStore.shared.load()
         refresh()
+    }
+
+    /// Las marcas en cola siguen viéndose como hechas (estado optimista) hasta
+    /// que el servidor las confirma.
+    private func restoreQueue() {
+        guard let data = UserDefaults.standard.data(forKey: Self.queueKey),
+              let saved = try? JSONDecoder().decode([QueuedMark].self, from: data) else { return }
+        queue = saved
+        for mark in saved {
+            for id in mark.itemIds {
+                deliveredOverride[id] = mark.delivered
+                pendingItemOps[id, default: 0] += 1
+            }
+        }
+    }
+
+    private func observeSettingsAndServer() {
+        // Cambian los tiempos de alerta → recolorear el riel.
+        PassSettingsStore.shared.$thresholds
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.rebuild(animated: false, allowLeaving: false) }
+            }
+            .store(in: &cancellables)
+        // Cambió el servidor en uso (público ↔ restaurante) → el socket se va con él.
+        NotificationCenter.default.publisher(for: APIService.baseURLChanged)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                Task { @MainActor in
+                    self?.usingLocalServer = APIService.shared.isUsingLocal
+                    #if DEBUG
+                    if DemoBackend.isEnabled { return }
+                    #endif
+                    SocketService.shared.reconnect(baseURL: APIService.shared.baseURL)
+                }
+            }
+            .store(in: &cancellables)
     }
 
     // MARK: — Red
@@ -92,7 +158,13 @@ final class OrdersViewModel: ObservableObject {
         let socket = SocketService.shared
         socket.onConnect = { [weak self] in
             // Al (re)conectar puede haberse perdido cualquier evento.
-            Task { @MainActor in self?.refresh() }
+            Task { @MainActor in
+                self?.refresh()
+                PassSettingsStore.shared.load()
+            }
+        }
+        socket.onPassSettings = {
+            Task { @MainActor in PassSettingsStore.shared.load() }
         }
         socket.onNewOrder = { [weak self] in
             Task { @MainActor in self?.scheduleRefresh() }
@@ -114,9 +186,11 @@ final class OrdersViewModel: ObservableObject {
 
     private func startTimers() {
         // Poll de respaldo: el socket es la vía principal.
+        // Sin conexión se reintenta más seguido para regresar en cuanto vuelva.
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                let offline = self?.isOffline ?? false
+                try? await Task.sleep(nanoseconds: offline ? 8_000_000_000 : 30_000_000_000)
                 self?.refresh()
             }
         }
@@ -160,20 +234,64 @@ final class OrdersViewModel: ObservableObject {
     private func load() async {
         do {
             orders = try await APIService.shared.fetchPreparingOrders()
+            isOffline = false
+            usingLocalServer = APIService.shared.isUsingLocal
             reconcileOverrides()
             let firstLoad = !hasLoaded
             hasLoaded = true
             rebuild(animated: true, playSound: !firstLoad)
-            if toast?.isError == true, toast?.message == Self.offlineMessage {
+            if toast?.isError == true, toast?.message == Self.serverErrorMessage {
                 toast = nil
             }
+            flushQueue()
         } catch {
             print("❌ Error fetching orders: \(error)")
-            showToast(Self.offlineMessage, isError: true, autoHide: false)
+            if APIService.isNetworkError(error) {
+                isOffline = true
+                // Abrió sin conexión: pinta el último tablero que se vio.
+                if !hasLoaded, let cached = APIService.shared.cachedPreparingOrders() {
+                    orders = cached
+                    hasLoaded = true
+                    rebuild(animated: false)
+                }
+            } else {
+                showToast(Self.serverErrorMessage, isError: true, autoHide: false)
+            }
         }
     }
 
-    private static let offlineMessage = "Sin conexión con el servidor — reintentando"
+    private static let serverErrorMessage = "El servidor no responde bien — reintentando"
+
+    /// Manda en orden las marcas guardadas sin conexión. Una que el servidor
+    /// rechaza (p.ej. el platillo ya se anuló) se descarta; una falla de red
+    /// detiene el envío hasta el siguiente intento.
+    private func flushQueue() {
+        guard !isFlushing, !queue.isEmpty else { return }
+        isFlushing = true
+        Task {
+            while let mark = queue.first {
+                do {
+                    try await APIService.shared.setItemsDelivered(mark.itemIds, delivered: mark.delivered)
+                } catch let error where APIService.isNetworkError(error) {
+                    isOffline = true
+                    break
+                } catch {
+                    print("⚠️ Marca en cola rechazada por el servidor, se descarta: \(error)")
+                }
+                queue.removeFirst()
+                finishOps(mark.itemIds)
+            }
+            isFlushing = false
+            if queue.isEmpty { refresh() }
+        }
+    }
+
+    private func finishOps(_ itemIds: [String]) {
+        for id in itemIds {
+            let left = (pendingItemOps[id] ?? 1) - 1
+            pendingItemOps[id] = left > 0 ? left : nil
+        }
+    }
 
     /// Suelta el estado optimista que el servidor ya confirmó.
     private func reconcileOverrides() {
@@ -215,18 +333,25 @@ final class OrdersViewModel: ObservableObject {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         rebuild(animated: true)
 
+        // Con marcas ya en cola, esta va detrás de ellas para respetar el orden.
+        if !queue.isEmpty {
+            queue.append(QueuedMark(itemIds: itemIds, delivered: target))
+            flushQueue()
+            return
+        }
+
         Task {
-            var failed = false
             do {
                 try await APIService.shared.setItemsDelivered(itemIds, delivered: target)
+                finishOps(itemIds)
+            } catch let error where APIService.isNetworkError(error) {
+                // Sin red: la marca se queda hecha en pantalla y se manda al volver.
+                queue.append(QueuedMark(itemIds: itemIds, delivered: target))
+                isOffline = true
+                rebuild(animated: true)
+                return
             } catch {
-                failed = true
-            }
-            for id in itemIds {
-                let left = (pendingItemOps[id] ?? 1) - 1
-                pendingItemOps[id] = left > 0 ? left : nil
-            }
-            if failed {
+                finishOps(itemIds)
                 for (id, value) in previous where (pendingItemOps[id] ?? 0) == 0 {
                     deliveredOverride[id] = value
                 }
@@ -246,17 +371,26 @@ final class OrdersViewModel: ObservableObject {
         }
         rebuild(animated: true)
 
+        if !queue.isEmpty {
+            queue.append(QueuedMark(itemIds: completed.itemIds, delivered: false))
+            flushQueue()
+            showToast("\(completed.label) regresó al pase", isError: false)
+            return
+        }
+
         Task {
             var failed = false
             do {
                 try await APIService.shared.setItemsDelivered(completed.itemIds, delivered: false)
+            } catch let error where APIService.isNetworkError(error) {
+                queue.append(QueuedMark(itemIds: completed.itemIds, delivered: false))
+                isOffline = true
+                showToast("\(completed.label) regresó al pase · se avisa al volver la conexión", isError: false)
+                return
             } catch {
                 failed = true
             }
-            for id in completed.itemIds {
-                let left = (pendingItemOps[id] ?? 1) - 1
-                pendingItemOps[id] = left > 0 ? left : nil
-            }
+            finishOps(completed.itemIds)
             if failed {
                 // Sigue entregada en el servidor: regresa a la franja.
                 for id in completed.itemIds { deliveredOverride[id] = true }
@@ -632,6 +766,9 @@ final class OrdersViewModel: ObservableObject {
         let title: String
         let label: String
         var subtitleParts = ["#\(order.orderNumber)"]
+        if order.table != nil, !isPractice, let guests = order.guestCount, guests > 0 {
+            subtitleParts.append("\(guests) PERS")
+        }
         if isPractice {
             title = "PRÁCTICA"
             label = "PRÁCTICA · #\(order.orderNumber)"
@@ -648,7 +785,11 @@ final class OrdersViewModel: ObservableObject {
             }
         }
         if batch.index > 0 { subtitleParts.append("RONDA \(batch.index + 1)") }
-        subtitleParts.append(PassDate.hour(batch.startDate))
+
+        let waiter = order.waiterName?
+            .split(separator: " ").first
+            .map { String($0).uppercased() }
+        let thresholds = PassSettingsStore.shared.thresholds
 
         return PassTicket(
             id: batch.id,
@@ -663,6 +804,8 @@ final class OrdersViewModel: ObservableObject {
             holdStartedAt: holdStartedAt,
             holdAccumulatedSeconds: accumulated,
             isPractice: isPractice,
+            waiter: waiter,
+            alert: food.isEmpty ? thresholds.beverage : thresholds.food,
             sections: sections,
             reprintItemIds: batch.items.map(\.id)
         )
@@ -722,7 +865,8 @@ final class OrdersViewModel: ObservableObject {
             note: (note?.isEmpty ?? true) ? nil : note,
             context: context,
             isChild: isChild,
-            delivered: isDelivered(item)
+            delivered: isDelivered(item),
+            queued: queuedItemIds.contains(item.id)
         )
     }
 

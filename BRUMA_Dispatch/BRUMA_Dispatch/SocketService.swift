@@ -16,6 +16,8 @@ class SocketService: ObservableObject {
     var onOrderUpdated: ((String) -> Void)?
     var onOrderRush: ((String) -> Void)?
     var onOrderHold: ((String) -> Void)?
+    /// Cambiaron los tiempos de alerta del Pase (Ajustes de otro iPad).
+    var onPassSettings: (() -> Void)?
     
     private init() {}
     
@@ -40,6 +42,14 @@ class SocketService: ObservableObject {
         socket?.disconnect()
         socket = nil
         manager = nil
+    }
+
+    /// El Pase cambió de servidor (público ↔ restaurante): conectar al nuevo.
+    func reconnect(baseURL: String) {
+        guard manager?.socketURL.absoluteString != baseURL else { return }
+        disconnect()
+        isConnected = false
+        connect(baseURL: baseURL)
     }
     
     private func setupEventHandlers() {
@@ -82,6 +92,10 @@ class SocketService: ObservableObject {
             self?.onOrderRush?(orderId)
         }
         
+        socket?.on("pass:settings") { [weak self] _, _ in
+            self?.onPassSettings?()
+        }
+
         socket?.on("order:hold") { [weak self] data, ack in
             guard let dict = data.first as? [String: Any],
                   let orderId = dict["id"] as? String else { return }

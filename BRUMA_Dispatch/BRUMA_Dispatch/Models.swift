@@ -28,6 +28,9 @@ struct Order: Codable, Identifiable {
     let holdStartedAt: String?
     let holdAccumulatedSeconds: Int?
     let isPractice: Bool?      // Modo Práctica (Bruma POS Mobile) — orden real, solo entrenamiento
+    let guestCount: Int?
+    /// Quien abrió la orden (lo agrega GET /api/orders). Nil en pedidos en línea.
+    let waiterName: String?
 }
 
 // MARK: - OrderItem
@@ -206,6 +209,8 @@ struct PassItem: Identifiable, Equatable {
     let context: String?
     let isChild: Bool
     let delivered: Bool
+    /// La marca está guardada en el iPad y todavía no llega al servidor (sin conexión).
+    let queued: Bool
 }
 
 struct PassSection: Identifiable, Equatable {
@@ -230,13 +235,14 @@ struct PassTicket: Identifiable, Equatable {
     let holdStartedAt: Date?
     let holdAccumulatedSeconds: Int
     let isPractice: Bool
+    /// Primer nombre del mesero, en mayúsculas ("LUIS"). Nil si no hay.
+    let waiter: String?
+    /// Tiempos de alerta de esta ronda: los de alimentos si trae algún alimento
+    /// (de lo que esta estación ve), si no los de bebidas. Vienen del servidor.
+    let alert: StationThresholds
     let sections: [PassSection]
     /// Todos los items no anulados de la ronda (para reimprimir completa).
     let reprintItemIds: [String]
-
-    static let attentionSeconds = 4 * 60
-    static let warningSeconds = 7 * 60
-    static let lateSeconds = 10 * 60
 
     var items: [PassItem] { sections.flatMap(\.items) }
     var totalCount: Int { sections.reduce(0) { $0 + $1.items.count } }
@@ -251,7 +257,7 @@ struct PassTicket: Identifiable, Equatable {
     }
 
     func isLate(at now: Date) -> Bool {
-        !isOnHold && elapsedSeconds(at: now) >= Self.lateSeconds
+        !isOnHold && elapsedSeconds(at: now) >= alert.late
     }
 }
 

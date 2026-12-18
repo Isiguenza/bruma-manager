@@ -238,3 +238,10 @@ export function emitWaitlistUpdated() {
   io.to("room:pos").emit("waitlist:updated", {});
   console.log("📡 Emitted waitlist:updated");
 }
+
+/** Cambiaron los tiempos de alerta del Pase: los iPads del Pase los vuelven a pedir. */
+export function emitPassSettingsUpdated() {
+  if (!io) return;
+  io.to("room:dispatch").emit("pass:settings", {});
+  console.log("📡 Emitted pass:settings");
+}

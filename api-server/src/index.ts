@@ -24,7 +24,7 @@ const io = new SocketServer(httpServer, {
 initSocket(io);
 
 // CORS: when credentials=true, origin cannot be "*"
-const defaultOrigins = ["https://admin.cocinabruma.com.mx", "https://cocinabruma.com.mx", "https://www.cocinabruma.com.mx", "http://localhost:3000"];
+const defaultOrigins = ["https://admin.cocinabruma.com.mx", "https://cocinabruma.com.mx", "https://www.cocinabruma.com.mx", "http://localhost:3000", "http://localhost:3010"]; // 3010 = ./dev-dashboard.sh
 const envOrigins = process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(",") : [];
 const allowedOrigins = [...new Set([...defaultOrigins, ...envOrigins])];
 
@@ -84,6 +84,7 @@ import internalRouter from "./routes/internal";
 import expensesRouter from "./routes/expenses";
 import surveysRouter from "./routes/surveys";
 import waitlistRouter from "./routes/waitlist";
+import kitchenRouter from "./routes/kitchen";
 
 app.use("/api", authRouter);
 app.use("/api", onlineOrdersRouter);
@@ -108,6 +109,7 @@ app.use("/api", mapFixturesRouter);
 app.use("/api", expensesRouter);
 app.use("/api", surveysRouter);
 app.use("/api", waitlistRouter);
+app.use("/api", kitchenRouter);
 app.use("/internal", internalRouter);
 
 // Open cash drawer — proxy to print server

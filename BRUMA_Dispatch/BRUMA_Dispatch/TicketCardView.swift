@@ -31,11 +31,11 @@ enum PassTheme {
     static let cardWidth: CGFloat = 300
     static let cardSpacing: CGFloat = 10
 
-    static func timerColor(elapsed: Int, onHold: Bool) -> Color {
+    static func timerColor(elapsed: Int, onHold: Bool, alert: StationThresholds) -> Color {
         if onHold { return muted }
-        if elapsed >= PassTicket.lateSeconds { return late }
-        if elapsed >= PassTicket.warningSeconds { return warning }
-        if elapsed >= PassTicket.attentionSeconds { return accent }
+        if elapsed >= alert.late { return late }
+        if elapsed >= alert.warning { return warning }
+        if elapsed >= alert.attention { return accent }
         return text
     }
 }
@@ -80,13 +80,19 @@ struct Unroll: ViewModifier, Animatable {
 struct TicketCardView: View, Equatable {
     let ticket: PassTicket
     let isReprinting: Bool
+    /// Sin conexión no se puede reimprimir (lo manda el servidor).
+    let canReprint: Bool
     let onToggleItem: (String) -> Void
     let onMarkAll: () -> Void
     let onHold: () -> Void
     let onReprint: () -> Void
 
+    /// El ícono de impresora ya no imprime de una: pide confirmar en el pie.
+    @State private var confirmingReprint = false
+    static let reprintConfirmSeconds = 5
+
     static func == (lhs: TicketCardView, rhs: TicketCardView) -> Bool {
-        lhs.ticket == rhs.ticket && lhs.isReprinting == rhs.isReprinting
+        lhs.ticket == rhs.ticket && lhs.isReprinting == rhs.isReprinting && lhs.canReprint == rhs.canReprint
     }
 
     var body: some View {
@@ -118,10 +124,23 @@ struct TicketCardView: View, Equatable {
                     Text(PassDate.clock(elapsed))
                         .font(.system(size: 25, weight: .black))
                         .monospacedDigit()
-                        .foregroundColor(PassTheme.timerColor(elapsed: elapsed, onHold: ticket.isOnHold))
+                        .foregroundColor(PassTheme.timerColor(elapsed: elapsed, onHold: ticket.isOnHold, alert: ticket.alert))
                 }
             }
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                if let waiter = ticket.waiter {
+                    HStack(spacing: 4) {
+                        Image(systemName: "person.fill")
+                            .font(.system(size: 11, weight: .bold))
+                        Text(waiter)
+                            .fontWeight(.heavy)
+                    }
+                    .foregroundColor(PassTheme.text)
+                    .lineLimit(1)
+                    .layoutPriority(1)
+                    .accessibilityLabel("Mesero \(waiter)")
+                    Text("·")
+                }
                 Text(ticket.subtitle)
                     .lineLimit(1)
                 Spacer(minLength: 0)
@@ -163,7 +182,7 @@ struct TicketCardView: View, Equatable {
             band("EN PAUSA · TIEMPO DETENIDO", background: PassTheme.hold, foreground: PassTheme.ground)
         } else {
             TimelineView(.periodic(from: .now, by: 1)) { context in
-                let over = ticket.elapsedSeconds(at: context.date) - PassTicket.lateSeconds
+                let over = ticket.elapsedSeconds(at: context.date) - ticket.alert.late
                 if over >= 0 {
                     band("FUERA DE TIEMPO +\(PassDate.clock(over))",
                          background: PassTheme.late, foreground: Color(hex: 0x1A0B05))
@@ -231,10 +250,84 @@ struct TicketCardView: View, Equatable {
 
     // MARK: — Pie: reimprimir · pausar · entregar todo
 
+    @ViewBuilder
     private var footer: some View {
+        if confirmingReprint && !isReprinting {
+            reprintConfirmation
+        } else {
+            actionsFooter
+        }
+    }
+
+    /// Mismo alto y mismos botones que el pie normal; se cancela solo.
+    private var reprintConfirmation: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("¿REIMPRIMIR ESTA RONDA?")
+                    .font(.system(size: 14, weight: .black))
+                    .kerning(1)
+                    .foregroundColor(PassTheme.accent)
+                Spacer(minLength: 0)
+                ReprintCountdown(seconds: Self.reprintConfirmSeconds)
+            }
+            .padding(.horizontal, 4)
+            HStack(spacing: 6) {
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) { confirmingReprint = false }
+                } label: {
+                    Text("CANCELAR")
+                        .font(.system(size: 14, weight: .black))
+                        .kerning(1)
+                        .foregroundColor(PassTheme.soft)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(PassTheme.control, lineWidth: 1))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PassPressStyle())
+                Button {
+                    confirmingReprint = false
+                    onReprint()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "printer.fill")
+                        Text("REIMPRIMIR")
+                    }
+                    .font(.system(size: 14, weight: .black))
+                    .kerning(1)
+                    .foregroundColor(PassTheme.ground)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 48)
+                    .background(PassTheme.accent)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(PassPressStyle())
+                .layoutPriority(1)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
+        .background(Color(hex: 0x24221A))
+        .overlay(alignment: .top) {
+            Rectangle()
+                .stroke(PassTheme.control, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                .frame(height: 1)
+        }
+        .task {
+            try? await Task.sleep(nanoseconds: UInt64(Self.reprintConfirmSeconds) * 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.snappy(duration: 0.2)) { confirmingReprint = false }
+        }
+        .transition(.opacity)
+    }
+
+    private var actionsFooter: some View {
         let remaining = ticket.totalCount - ticket.doneCount
         return HStack(spacing: 6) {
-            Button(action: onReprint) {
+            Button {
+                withAnimation(.snappy(duration: 0.2)) { confirmingReprint = true }
+            } label: {
                 Group {
                     if isReprinting {
                         ProgressView().tint(PassTheme.ground)
@@ -253,8 +346,9 @@ struct TicketCardView: View, Equatable {
             }
             .buttonStyle(PassPressStyle())
             // Sin `.disabled`: atenuaría el botón justo cuando debe verse sólido.
-            .allowsHitTesting(!isReprinting)
-            .accessibilityLabel("Reimprimir comanda")
+            .allowsHitTesting(!isReprinting && canReprint)
+            .opacity(canReprint || isReprinting ? 1 : 0.35)
+            .accessibilityLabel(canReprint ? "Reimprimir comanda" : "Reimprimir no disponible sin conexión")
 
             Button(action: onHold) {
                 Image(systemName: ticket.isOnHold ? "play.fill" : "pause.fill")
@@ -391,5 +485,35 @@ private struct PassItemRow: View {
             }
         }
         .frame(width: 26, height: 26)
+        .overlay(alignment: .topTrailing) {
+            // Marca guardada en el iPad, sin enviar todavía (sin conexión).
+            if item.queued {
+                Image(systemName: "clock.fill")
+                    .font(.system(size: 9, weight: .black))
+                    .foregroundColor(PassTheme.ground)
+                    .frame(width: 16, height: 16)
+                    .background(Circle().fill(PassTheme.accent))
+                    .overlay(Circle().strokeBorder(PassTheme.card, lineWidth: 2))
+                    .offset(x: 7, y: -7)
+                    .accessibilityLabel("Pendiente de enviar")
+            }
+        }
+    }
+}
+
+
+/// Cuenta regresiva de la confirmación de reimpresión ("5 s" → "1 s").
+private struct ReprintCountdown: View {
+    let seconds: Int
+    @State private var start = Date()
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let left = max(1, seconds - Int(context.date.timeIntervalSince(start)))
+            Text("\(left) s")
+                .font(.system(size: 14, weight: .black))
+                .monospacedDigit()
+                .foregroundColor(PassTheme.muted)
+        }
     }
 }

@@ -23,6 +23,7 @@ import {
   UserCircle,
   Globe,
   Wallet,
+  Timer,
 } from "@phosphor-icons/react";
 
 /**
@@ -51,6 +52,7 @@ export const navSections: NavSection[] = [
       { title: "Inicio", url: "/dashboard", icon: House, keywords: ["hoy", "resumen", "dashboard"] },
       { title: "Órdenes", url: "/orders/history", icon: ClipboardText, keywords: ["historial", "pedidos", "tickets"] },
       { title: "Mesas", url: "/tables", icon: Armchair, keywords: ["mapa", "salón"] },
+      { title: "Cocina", url: "/kitchen", icon: Timer, keywords: ["pase", "tiempos", "demora", "platillos lentos", "comandas"] },
     ],
   },
   {

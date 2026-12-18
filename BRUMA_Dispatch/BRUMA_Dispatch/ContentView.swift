@@ -17,7 +17,12 @@ struct ContentView: View {
     var body: some View {
         VStack(spacing: 0) {
             headerBar
-            PassTheme.line.frame(height: 1)
+            statsBar
+            if viewModel.isOffline {
+                offlineBanner
+            } else {
+                PassTheme.line.frame(height: 1)
+            }
 
             if viewModel.tickets.isEmpty {
                 emptyState
@@ -26,6 +31,7 @@ struct ContentView: View {
                     tickets: viewModel.tickets,
                     leavingIds: viewModel.leavingIds,
                     reprintingTicketId: viewModel.reprintingTicketId,
+                    canReprint: !viewModel.isOffline,
                     onToggleItem: { viewModel.toggleItem($0) },
                     onMarkAll: { viewModel.markRemaining($0) },
                     onHold: { viewModel.toggleHold($0) },
@@ -36,11 +42,13 @@ struct ContentView: View {
             PassTheme.line.frame(height: 1)
             bottomBar
         }
+        .underFloatingTabBar()
         .background(PassTheme.ground.ignoresSafeArea())
         .foregroundColor(PassTheme.text)
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showSettings) {
-            SettingsSheet(kdsViewMode: $kdsViewMode, isConnected: socket.isConnected)
+            SettingsSheet(kdsViewMode: $kdsViewMode, isConnected: socket.isConnected,
+                          usingLocalServer: viewModel.usingLocalServer, isOffline: viewModel.isOffline)
         }
         .onAppear {
             viewModel.viewMode = kdsViewMode
@@ -57,30 +65,22 @@ struct ContentView: View {
 
     // MARK: — Barra superior
 
+    /// Fila 1: PASE a la izquierda, reloj y botones a la derecha. El centro se
+    /// deja libre a propósito: ahí flota la tab bar nativa (Comandas · Cocina).
     private var headerBar: some View {
-        HStack(spacing: 22) {
+        HStack(spacing: 16) {
             HStack(spacing: 10) {
                 Text("PASE")
                     .font(.system(size: 24, weight: .black))
                     .kerning(2)
                     .fixedSize()
                 Circle()
-                    .fill(socket.isConnected ? PassTheme.done : PassTheme.late)
+                    .fill(statusColor)
                     .frame(width: 9, height: 9)
-                    .accessibilityLabel(socket.isConnected ? "En línea" : "Sin conexión en tiempo real")
+                    .accessibilityLabel(statusLabel)
             }
 
-            // En vertical no caben las tres cifras: se van soltando las menos
-            // urgentes antes que apachurrar el filtro o el reloj.
-            ViewThatFits(in: .horizontal) {
-                stats(showHold: true, showOldest: true)
-                stats(showHold: false, showOldest: true)
-                stats(showHold: false, showOldest: false)
-                Color.clear.frame(width: 0, height: 0)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            filterControl
+            Spacer(minLength: 0)
 
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 Text(PassDate.hour(context.date))
@@ -102,6 +102,79 @@ struct ContentView: View {
         .frame(height: 60)
     }
 
+    private var statusColor: Color {
+        if viewModel.isOffline { return PassTheme.late }
+        if viewModel.usingLocalServer { return PassTheme.accent }
+        return socket.isConnected ? PassTheme.done : PassTheme.warning
+    }
+
+    private var statusLabel: String {
+        if viewModel.isOffline { return "Sin conexión" }
+        if viewModel.usingLocalServer { return "Conectado al servidor del restaurante" }
+        return socket.isConnected ? "En línea" : "Sin conexión en tiempo real"
+    }
+
+    /// Fila 2: cifras a la izquierda, filtro a la derecha.
+    private var statsBar: some View {
+        HStack(spacing: 18) {
+            // En vertical no caben las tres cifras: se van soltando las menos
+            // urgentes antes que apachurrar el filtro.
+            ViewThatFits(in: .horizontal) {
+                stats(showHold: true, showOldest: true)
+                stats(showHold: false, showOldest: true)
+                stats(showHold: false, showOldest: false)
+                Color.clear.frame(width: 0, height: 0)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if viewModel.usingLocalServer && !viewModel.isOffline {
+                Text("SERVIDOR DEL RESTAURANTE")
+                    .font(.system(size: 11, weight: .heavy))
+                    .kerning(1.2)
+                    .foregroundColor(PassTheme.accent)
+                    .padding(.horizontal, 10)
+                    .frame(height: 26)
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(PassTheme.accent.opacity(0.6), lineWidth: 1))
+                    .fixedSize()
+            }
+
+            filterControl
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 50)
+    }
+
+    /// Sin respuesta de ningún servidor: el tablero sigue y las marcas esperan.
+    private var offlineBanner: some View {
+        let queued = viewModel.queuedItemIds.count
+        return HStack(spacing: 12) {
+            Image(systemName: "wifi.slash")
+                .font(.system(size: 17, weight: .bold))
+                .foregroundColor(PassTheme.warning)
+            Text(queued > 0 ? "SIN CONEXIÓN · \(queued) \(queued == 1 ? "MARCA" : "MARCAS") EN COLA" : "SIN CONEXIÓN")
+                .font(.system(size: 15, weight: .black))
+                .kerning(1)
+                .foregroundColor(PassTheme.warning)
+                .fixedSize()
+            Text("Lo que marques se manda solo al volver. Las comandas nuevas no llegan hasta reconectar.")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(Color(hex: 0xE6C7B5))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Spacer(minLength: 0)
+            Text("Reintentando…")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundColor(PassTheme.muted)
+                .fixedSize()
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 52)
+        .background(Color(hex: 0x2A1A12))
+        .overlay(alignment: .top) { Color(hex: 0x5A2E1C).frame(height: 1) }
+        .overlay(alignment: .bottom) { Color(hex: 0x5A2E1C).frame(height: 1) }
+        .accessibilityElement(children: .combine)
+    }
+
     private func stats(showHold: Bool, showOldest: Bool) -> some View {
         let onHold = viewModel.tickets.filter(\.isOnHold).count
         return HStack(alignment: .firstTextBaseline, spacing: 18) {
@@ -113,10 +186,10 @@ struct ContentView: View {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     let oldest = viewModel.tickets
                         .filter { !$0.isOnHold }
-                        .map { $0.elapsedSeconds(at: context.date) }
-                        .max() ?? 0
-                    stat("MÁS ANTIGUA", value: PassDate.clock(oldest),
-                         color: PassTheme.timerColor(elapsed: oldest, onHold: false))
+                        .max { $0.elapsedSeconds(at: context.date) < $1.elapsedSeconds(at: context.date) }
+                    let elapsed = oldest?.elapsedSeconds(at: context.date) ?? 0
+                    stat("MÁS ANTIGUA", value: PassDate.clock(elapsed),
+                         color: oldest.map { PassTheme.timerColor(elapsed: elapsed, onHold: false, alert: $0.alert) } ?? PassTheme.text)
                 }
             }
         }
@@ -295,6 +368,7 @@ private struct PassRail: View {
     let tickets: [PassTicket]
     let leavingIds: Set<String>
     let reprintingTicketId: String?
+    let canReprint: Bool
     let onToggleItem: (String) -> Void
     let onMarkAll: (PassTicket) -> Void
     let onHold: (PassTicket) -> Void
@@ -329,6 +403,7 @@ private struct PassRail: View {
                             TicketCardView(
                                 ticket: ticket,
                                 isReprinting: reprintingTicketId == ticket.id,
+                                canReprint: canReprint,
                                 onToggleItem: onToggleItem,
                                 onMarkAll: { onMarkAll(ticket) },
                                 onHold: { onHold(ticket) },
@@ -463,6 +538,9 @@ private extension View {
 struct SettingsSheet: View {
     @Binding var kdsViewMode: String
     let isConnected: Bool
+    let usingLocalServer: Bool
+    let isOffline: Bool
+    @ObservedObject private var settings = PassSettingsStore.shared
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -474,7 +552,7 @@ struct SettingsSheet: View {
                         Text("Solo alimentos").tag("food")
                         Text("Solo bebidas").tag("beverages")
                     }
-                    .pickerStyle(.inline)
+                    .pickerStyle(.segmented)
                     .labelsHidden()
                 } header: {
                     Text("Filtro de comanda")
@@ -482,9 +560,32 @@ struct SettingsSheet: View {
                     Text("Con filtro, \"Entregar todo\" y el aviso de ronda completa solo cuentan lo que esta estación ve.")
                 }
 
-                Section("Conexión") {
-                    LabeledContent("Tiempo real", value: isConnected ? "Conectado" : "Reconectando…")
-                    LabeledContent("Servidor", value: APIService.shared.baseURL)
+                Section {
+                    ThresholdHeaderRow()
+                    ThresholdRow(title: "Alimentos", value: binding(\.food))
+                    ThresholdRow(title: "Bebidas", value: binding(\.beverage))
+                } header: {
+                    Text("Tiempos de alerta")
+                } footer: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Una ronda con algún alimento usa los tiempos de alimentos. Se guardan en el servidor: aplican a todos los iPads del Pase y a las métricas de \"a tiempo\".")
+                        if let error = settings.saveError {
+                            Text(error).foregroundStyle(.red)
+                        }
+                    }
+                }
+
+                Section {
+                    LabeledContent("Tiempo real", value: isOffline ? "Sin conexión" : (isConnected ? "Conectado" : "Reconectando…"))
+                    LabeledContent("Servidor", value: APIService.shared.primaryURL.replacingOccurrences(of: "https://", with: ""))
+                    if let local = APIService.shared.localURL {
+                        LabeledContent("Respaldo en el restaurante",
+                                       value: local.replacingOccurrences(of: "http://", with: "") + (usingLocalServer ? " · en uso" : ""))
+                    }
+                } header: {
+                    Text("Conexión")
+                } footer: {
+                    Text("Si el servidor principal no responde, el Pase cambia solo al del restaurante.")
                 }
             }
             .navigationTitle("Ajustes")
@@ -496,6 +597,97 @@ struct SettingsSheet: View {
             }
         }
         .preferredColorScheme(.dark)
+    }
+
+    private func binding(_ keyPath: WritableKeyPath<PassThresholds, StationThresholds>) -> Binding<StationThresholds> {
+        Binding(
+            get: { settings.thresholds[keyPath: keyPath] },
+            set: { new in
+                var all = settings.thresholds
+                all[keyPath: keyPath] = new
+                settings.update(all)
+            }
+        )
+    }
+}
+
+private struct ThresholdHeaderRow: View {
+    var body: some View {
+        HStack(spacing: 12) {
+            Color.clear.frame(width: 96, height: 1)
+            column("Atención", PassTheme.accent)
+            column("Retraso", PassTheme.warning)
+            column("Fuera de tiempo", PassTheme.late)
+        }
+        .font(.system(size: 12, weight: .semibold))
+        .foregroundStyle(.secondary)
+    }
+
+    private func column(_ title: String, _ color: Color) -> some View {
+        HStack(spacing: 6) {
+            Circle().fill(color).frame(width: 10, height: 10)
+            Text(title).lineLimit(1).minimumScaleFactor(0.8)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Tres pasos en minutos. Cada uno queda entre el anterior y el siguiente, así
+/// nunca se puede guardar un orden inválido (el servidor también lo valida).
+private struct ThresholdRow: View {
+    let title: String
+    @Binding var value: StationThresholds
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text(title)
+                .fontWeight(.semibold)
+                .frame(width: 96, alignment: .leading)
+            MinuteStepper(seconds: $value.attention, range: Self.safe(1, value.warning / 60 - 1))
+            MinuteStepper(seconds: $value.warning, range: Self.safe(value.attention / 60 + 1, value.late / 60 - 1))
+            MinuteStepper(seconds: $value.late, range: Self.safe(value.warning / 60 + 1, 60))
+        }
+        .padding(.vertical, 6)
+    }
+
+    /// Un `ClosedRange` al revés truena la app: si los segundos del servidor no
+    /// caen en minutos exactos, el rango se colapsa en vez de invertirse.
+    static func safe(_ lower: Int, _ upper: Int) -> ClosedRange<Int> {
+        let lo = max(1, lower)
+        return lo...max(lo, upper)
+    }
+}
+
+private struct MinuteStepper: View {
+    @Binding var seconds: Int
+    let range: ClosedRange<Int>
+
+    var body: some View {
+        let minutes = seconds / 60
+        HStack(spacing: 0) {
+            step("minus", enabled: minutes > range.lowerBound) { seconds = (minutes - 1) * 60 }
+            Text("\(minutes) min")
+                .font(.system(size: 16, weight: .semibold))
+                .monospacedDigit()
+                .frame(maxWidth: .infinity)
+            step("plus", enabled: minutes < range.upperBound) { seconds = (minutes + 1) * 60 }
+        }
+        .frame(height: 40)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color(.tertiarySystemFill)))
+        .frame(maxWidth: .infinity)
+    }
+
+    private func step(_ icon: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 15, weight: .bold))
+                .frame(width: 42, height: 40)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.3)
+        .accessibilityLabel(icon == "plus" ? "Más" : "Menos")
     }
 }
 

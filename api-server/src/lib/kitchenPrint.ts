@@ -38,6 +38,8 @@ interface PrintKitchenComandaOptions {
   guestCount?: number | null;
   isDelivery?: boolean;
   isPractice?: boolean;
+  /** Reimpresión manual (botón "Reimprimir" del Pase): letrero REIMPRESION arriba. */
+  isReprint?: boolean;
   items: PrintableItem[];
 }
 
@@ -311,6 +313,7 @@ export async function printKitchenComanda(opts: PrintKitchenComandaOptions): Pro
     items,
     isDelivery: opts.isDelivery ?? !opts.tableNumber,
     ...(opts.isPractice ? { isPractice: true } : {}),
+    ...(opts.isReprint ? { isReprint: true } : {}),
     ...(opts.tableNumber ? { tableNumber: opts.tableNumber } : {}),
     ...(opts.customerName ? { customerName: opts.customerName } : {}),
     ...(opts.guestCount ? { guestCount: opts.guestCount } : {}),

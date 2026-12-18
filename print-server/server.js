@@ -7,6 +7,9 @@ const fs = require('fs');
 const path = require('path');
 const { exec } = require('child_process');
 const os = require('os');
+// Comanda como imagen (Montserrat). Debe cargarse antes que cualquier dibujo de
+// texto: fija FONTCONFIG_FILE a ./fonts. Si falla, cada comanda cae a texto.
+const comandaImage = require('./comandaImage');
 
 // Set timezone to Mexico City
 process.env.TZ = 'America/Mexico_City';
@@ -1292,41 +1295,54 @@ app.post('/print-guest', async (req, res) => {
 });
 
 // Función para enviar a la impresora de cocina
-function sendToKitchenPrinter(content) {
-  return new Promise((resolve, reject) => {
-    if (KITCHEN_PRINTER_IP === "YOUR_KITCHEN_PRINTER_IP") {
-      console.warn("⚠️  Kitchen printer IP not configured, skipping print");
-      resolve();
-      return;
-    }
-    const client = new net.Socket();
-    
-    client.connect(KITCHEN_PRINTER_PORT, KITCHEN_PRINTER_IP, () => {
-      console.log("🍳 Conectado a impresora de cocina");
-      client.write(content, "binary");
+/**
+ * Envío para comandas (que ahora son imagen: decenas o cientos de KB).
+ * Devuelve dos promesas:
+ *  - `connected`: la impresora aceptó la conexión (con esto ya se le contesta
+ *    al api-server, que espera máximo 8 s y si no, REINTENTA → comanda doble).
+ *  - `finished`: se terminó de mandar todo.
+ * NUNCA corta a media transmisión: el corte por tiempo empieza a contar hasta
+ * que el último byte salió (antes había un `destroy` fijo a los 5 s, que con
+ * una comanda grande la cortaba a la mitad del papel).
+ */
+function streamToPrinter(ip, port, content, label) {
+  let resolveConnected, rejectConnected, resolveFinished, rejectFinished;
+  const connected = new Promise((res, rej) => { resolveConnected = res; rejectConnected = rej; });
+  const finished = new Promise((res, rej) => { resolveFinished = res; rejectFinished = rej; });
+  finished.catch(() => {}); // quien no lo espere no deja una promesa rechazada suelta
+  const client = new net.Socket();
+  let done = false;
+  const finish = () => { if (!done) { done = true; resolveFinished(); } };
+
+  const connectTimer = setTimeout(() => {
+    if (done) return;
+    done = true;
+    client.destroy();
+    const err = new Error(`Sin respuesta de la impresora ${label} (${ip}:${port})`);
+    rejectConnected(err);
+    rejectFinished(err);
+  }, 5000);
+
+  client.connect(port, ip, () => {
+    clearTimeout(connectTimer);
+    resolveConnected();
+    client.write(content, "binary", () => {
+      // Todo salió del socket: cerrar con calma; si la impresora no cierra, soltar en 10 s.
+      client.end();
+      setTimeout(() => { client.destroy(); finish(); }, 10000);
     });
-    
-    client.on("data", (data) => {
-      console.log("Respuesta de impresora cocina:", data);
-      client.destroy();
-      resolve();
-    });
-    
-    client.on("close", () => {
-      console.log("Conexión cocina cerrada");
-      resolve();
-    });
-    
-    client.on("error", (err) => {
-      console.error("Error de conexión cocina:", err);
-      reject(err);
-    });
-    
-    setTimeout(() => {
-      client.destroy();
-      resolve();
-    }, 5000);
   });
+  client.on("close", finish);
+  client.on("error", (err) => {
+    clearTimeout(connectTimer);
+    console.error(`Error de conexión ${label}:`, err.message);
+    if (!done) {
+      done = true;
+      rejectConnected(err);
+      rejectFinished(err);
+    }
+  });
+  return { connected, finished };
 }
 
 // Comanda de cocina por estación: cada estación sale en su propio ticket con
@@ -1369,7 +1385,7 @@ function splitComandaByStation(items) {
     .map((s) => ({ ...s, items: groups.get(s.key) }));
 }
 
-function buildComandaTicket({ title, tableNumber, orderNumber, customerName, items, guestCount, isPractice, timeStr }) {
+function buildComandaTicket({ title, tableNumber, orderNumber, customerName, items, guestCount, isPractice, isReprint, timeStr }) {
   let content = "";
 
   // Inicializar impresora
@@ -1378,6 +1394,19 @@ function buildComandaTicket({ title, tableNumber, orderNumber, customerName, ite
   // Modo Práctica: letrero grande hasta arriba, antes que nada más — la
   // comanda es real (imprime/aparece en el Pase) pero nunca se debe
   // confundir con un pedido real de cocina.
+  // Reimpresión (botón "Reimprimir" del Pase): letrero grande hasta arriba de
+  // CADA ticket de estación, para que cocina no la prepare dos veces.
+  if (isReprint) {
+    content += commands.alignCenter;
+    content += commands.bold;
+    content += commands.textSizeLarge;
+    content += "REIMPRESION\n";
+    content += commands.textSizeNormal;
+    content += commands.boldOff;
+    content += solidLine() + commands.feedLine;
+    content += commands.feedLine;
+  }
+
   if (isPractice) {
     content += commands.alignCenter;
     content += commands.bold;
@@ -1602,42 +1631,214 @@ function buildComandaTicket({ title, tableNumber, orderNumber, customerName, ite
   return { content, label };
 }
 
+// ── Comanda como imagen ────────────────────────────────────────────────────
+// Mismo QUÉ se imprime que buildComandaTicket (paquetes juntos, asientos,
+// tiempos, detalles del flujo, notas); solo cambia el CÓMO (comandaImage.js).
+// Si cambias una regla de qué se imprime, cámbiala en los dos.
+
+function comandaItemDetails(item) {
+  const details = [];
+  if (item.frosting) details.push({ type: "mod", text: `Escarchado: ${item.frosting}` });
+  if (item.topping) details.push({ type: "mod", text: `Topping: ${item.topping}` });
+  if (item.extra) details.push({ type: "mod", text: `Extra: ${item.extra}` });
+  const hasSelectionMetadata = Array.isArray(item.flowSteps)
+    && item.flowSteps.some((step) => Object.prototype.hasOwnProperty.call(step || {}, "isChildItemSelection"));
+  const printableFlowSteps = Array.isArray(item.flowSteps) && (!isPackageParent(item) || hasSelectionMetadata)
+    ? item.flowSteps.filter((step) => {
+        const name = String(step?.name || "");
+        if (/hacer\s+paquete/i.test(name)) return false;
+        if (/^sin\s+paquete$/i.test(name)) return false;
+        return step?.isChildItemSelection !== true;
+      })
+    : [];
+  for (const step of printableFlowSteps) details.push({ type: "mod", text: String(step.name) });
+  if (item.notes) details.push({ type: "note", text: String(item.notes) });
+  return details;
+}
+
+function buildComandaModel({ title, tableNumber, orderNumber, customerName, items, guestCount, isPractice, isReprint, timeStr }) {
+  const upper = (t) => String(t || "").toLocaleUpperCase("es-MX");
+  const platformMatch = customerName ? customerName.match(/^(Uber|Rappi|Didi)\s*#([A-Za-z0-9]{4})/i) : null;
+  const pax = guestCount || 1;
+  const meta = [`${pax} ${pax === 1 ? "persona" : "personas"}`];
+  if (customerName && !platformMatch) meta.push(customerName);
+
+  const parentInTicket = (child) => !!child.parentName && items.some(
+    (p) => !isPackageChild(p) && matchesPackageParent(p.name, child.parentName)
+  );
+
+  const bySeat = {};
+  for (const item of items) {
+    const seat = item.seat || "C";
+    (bySeat[seat] = bySeat[seat] || []).push(item);
+  }
+  const seats = Object.keys(bySeat).sort((a, b) => {
+    if (a === "C") return 1;
+    if (b === "C") return -1;
+    return a.localeCompare(b);
+  });
+  // Encabezado de asiento solo cuando aporta: hay asientos reales, no "todo compartido".
+  const showSeatTitles = !(seats.length === 1 && seats[0] === "C");
+
+  const groups = seats.map((seat) => {
+    const byCourse = {};
+    for (const item of bySeat[seat]) {
+      const course = item.course || 1;
+      (byCourse[course] = byCourse[course] || []).push(item);
+    }
+    const courses = Object.keys(byCourse).sort((a, b) => a - b);
+    return {
+      title: showSeatTitles ? (seat === "C" ? "COMPARTIDO" : `ASIENTO ${upper(seat)}`) : null,
+      courses: courses.map((course) => ({
+        title: courses.length > 1 ? `TIEMPO ${course}` : null,
+        items: keepPackageItemsTogether(byCourse[course]).map((item) => {
+          const child = isPackageChild(item);
+          const withParent = child && parentInTicket(item);
+          return {
+            qty: item.qty,
+            name: upper(item.name),
+            badge: !child && isPackageParent(item) ? upper(item.packageLabel || "PAQUETE") : null,
+            child: withParent,
+            from: child && !withParent ? item.parentName || null : null,
+            details: comandaItemDetails(item),
+          };
+        }),
+      })),
+    };
+  });
+
+  return {
+    isReprint: !!isReprint,
+    isPractice: !!isPractice,
+    title,
+    headline: tableNumber ? `MESA ${tableNumber}` : "PARA LLEVAR",
+    orderNumber: orderNumber || "",
+    platform: platformMatch ? `${platformMatch[1]} #${platformMatch[2]}` : null,
+    meta,
+    groups,
+    footer: timeStr,
+  };
+}
+
+/** Una estación como imagen: init + raster + avance + corte. Lanza si falla. */
+async function buildComandaImageTicket(args) {
+  const png = await comandaImage.renderComandaPng(buildComandaModel(args));
+  const raster = await comandaImage.pngToEscPos(png);
+  if (!raster) throw new Error("raster vacío");
+  return commands.init + commands.alignCenter + raster + "\n" + commands.feed + commands.cut;
+}
+
+/**
+ * Tickets de comanda (uno por estación). Cada estación intenta imagen y, si
+ * falla, sale en texto como siempre. COMANDA_TEXT_MODE=1 fuerza texto.
+ */
+async function buildComandaContent({ items, ...rest }) {
+  const groups = splitComandaByStation(inferLegacyPackageChildren(items));
+  const onlyFood = groups.length === 1 && groups[0].key === "alimentos";
+  let content = "";
+  let label = "";
+  let imageCount = 0;
+  for (const group of groups) {
+    const args = { ...rest, title: onlyFood ? "COMANDA" : group.title, items: group.items };
+    label = rest.tableNumber ? `MESA ${rest.tableNumber}` : "PARA LLEVAR";
+    if (process.env.COMANDA_TEXT_MODE !== "1") {
+      try {
+        content += await buildComandaImageTicket(args);
+        imageCount++;
+        continue;
+      } catch (error) {
+        console.error(`⚠️ Comanda como imagen falló (${group.key}), sale en texto:`, error.message);
+      }
+    }
+    content += buildComandaTicket(args).content;
+  }
+  return { content, label, groups, imageCount };
+}
+
+/** Comanda de muestra para probar sin una orden real. */
+function demoComandaPayload() {
+  return {
+    tableNumber: "3",
+    orderNumber: "1287",
+    guestCount: 4,
+    isReprint: true,
+    items: [
+      { qty: 2, name: "Limonada - Mineral", station: "bebidas", isBeverage: true },
+      { qty: 1, name: "Aguachile BRUMA", station: "alimentos", flowSteps: [{ name: "Verde" }], notes: "Sin cebolla" },
+      { qty: 1, name: "Camarones roca", station: "alimentos" },
+      { qty: 2, name: "Taco de camarón - Orden", station: "alimentos", flowSteps: [{ name: "Tortilla de harina" }] },
+    ],
+  };
+}
+
+function comandaTimeStr(now = new Date()) {
+  const dateStr = now.toLocaleDateString("es-MX", { day: "2-digit", month: "2-digit", year: "numeric", timeZone: "America/Mexico_City" });
+  return `${dateStr} · ${now.toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit", timeZone: "America/Mexico_City" })}`;
+}
+
+// POST /print-comanda/preview (mismo body que /print-comanda, o vacío = muestra)
+// → PNG de la primera estación. No imprime nada.
+app.post('/print-comanda/preview', async (req, res) => {
+  try {
+    const body = req.body?.items?.length ? req.body : demoComandaPayload();
+    const groups = splitComandaByStation(inferLegacyPackageChildren(body.items));
+    const station = groups.find((g) => g.key === req.query.station) || groups[0];
+    const onlyFood = groups.length === 1 && groups[0].key === "alimentos";
+    const png = await comandaImage.renderComandaPng(buildComandaModel({
+      ...body, timeStr: comandaTimeStr(), title: onlyFood ? "COMANDA" : station.title, items: station.items,
+    }));
+    res.type("png").send(png);
+  } catch (error) {
+    console.error("Error en preview de comanda:", error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// POST /print-comanda/test → comanda de muestra en la impresora de TICKETS
+// (caja), para probar el diseño sin interrumpir a cocina.
+app.post('/print-comanda/test', async (req, res) => {
+  try {
+    const body = req.body?.items?.length ? req.body : demoComandaPayload();
+    const { content, imageCount, groups } = await buildComandaContent({ ...body, timeStr: comandaTimeStr() });
+    const send = streamToPrinter(PRINTER_IP, PRINTER_PORT, content, "tickets (prueba de comanda)");
+    await send.connected;
+    res.json({ success: true, stations: groups.length, asImage: imageCount });
+  } catch (error) {
+    console.error("Error en comanda de prueba:", error);
+    res.status(500).json({ error: "Error al imprimir comanda de prueba" });
+  }
+});
+
 // Endpoint para imprimir comanda en cocina
 app.post('/print-comanda', async (req, res) => {
   try {
-    const { tableNumber, orderNumber, customerName, items, guestCount, isPractice } = req.body;
+    const { tableNumber, orderNumber, customerName, items, guestCount, isPractice, isReprint } = req.body;
 
     if (!items || items.length === 0) {
       return res.status(400).json({ error: "No items to print" });
     }
 
-    const now = new Date();
-    // Fecha + hora al pie de la comanda ("14/12/2026 · 13:05"). "·" es 0xB7,
-    // seguro en WPC1252 (ver nota de caracteres de la impresora).
-    const dateStr = now.toLocaleDateString("es-MX", { day: "2-digit", month: "2-digit", year: "numeric", timeZone: "America/Mexico_City" });
-    const timeStr = `${dateStr} · ${now.toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit", timeZone: "America/Mexico_City" })}`;
+    // Fecha + hora al pie de la comanda ("14/12/2026 · 13:05").
+    const timeStr = comandaTimeStr();
 
     // Cocina prepara el paquete como un bloque: fuerte, entrada y bebida.
     // El Pase conserva su propio ruteo; esta agrupación solo cambia papel.
-    const groups = splitComandaByStation(inferLegacyPackageChildren(items));
-    const onlyFood = groups.length === 1 && groups[0].key === "alimentos";
-
-    let content = "";
-    let label = "";
-    for (const group of groups) {
-      const ticket = buildComandaTicket({
-        title: onlyFood ? "COMANDA" : group.title,
-        tableNumber, orderNumber, customerName, guestCount, isPractice, timeStr,
-        items: group.items,
-      });
-      content += ticket.content;
-      label = ticket.label;
-    }
+    // Cada estación sale como imagen; si falla, en texto (buildComandaContent).
+    const { content, label, groups, imageCount } = await buildComandaContent({
+      tableNumber, orderNumber, customerName, guestCount, isPractice, isReprint, timeStr, items,
+    });
 
     // Un solo envío con todos los tickets: no se intercalan con otra comanda.
-    await sendToKitchenPrinter(content);
+    // Se contesta en cuanto la impresora acepta la conexión (ver streamToPrinter).
+    if (KITCHEN_PRINTER_IP === "YOUR_KITCHEN_PRINTER_IP") {
+      console.warn("⚠️  Kitchen printer IP not configured, skipping print");
+    } else {
+      const send = streamToPrinter(KITCHEN_PRINTER_IP, KITCHEN_PRINTER_PORT, content, "cocina");
+      await send.connected;
+      send.finished.catch((err) => console.error("❌ La comanda no terminó de mandarse:", err.message));
+    }
 
-    console.log(`🍳 Comanda impresa: ${label} - ${items.length} items (${groups.map((g) => `${g.key}:${g.items.length}`).join(", ")})`);
+    console.log(`🍳 Comanda impresa: ${label} - ${items.length} items (${groups.map((g) => `${g.key}:${g.items.length}`).join(", ")}) · ${imageCount}/${groups.length} como imagen`);
     res.json({ success: true });
   } catch (error) {
     console.error("Error printing comanda:", error);

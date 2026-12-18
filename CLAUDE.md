@@ -67,9 +67,30 @@ deja de aplicar, corregirlo o borrarlo en vez de apilar notas viejas.
   simulador contra el API real marca el platillo entregado en el restaurante.
   Cada tarjeta tiene botón "Reimprimir" → `POST /api/orders/:id/reprint-comanda`
   con `itemIds` de esa ronda (el endpoint acepta `itemIds` opcional: con él
-  reimprime solo esos items, sin él toda la orden).
+  reimprime solo esos items, sin él toda la orden). La reimpresión manda
+  `isReprint: true` y el print-server pone "REIMPRESION" en grande arriba de cada
+  ticket de estación, para que cocina no la prepare dos veces (cambio solo de
+  servidor: el Pase no se toca).
   El nombre de carpeta/target sigue siendo `BRUMA_Dispatch` (solo cambió el
   título en la UI).
+  **Tabs Comandas · Cocina** (`PassRootView` en `BRUMA_DispatchApp.swift`, `.tabItem`
+  porque la app soporta iOS 17). La TabView de iPad le mete a cada tab el alto de la
+  barra flotante; `.underFloatingTabBar()` sube el encabezado al renglón de la barra
+  (el encabezado deja libre el centro). Tab Cocina = `KitchenView` (métricas del
+  servidor). Tarjeta: mesero (`GET /orders` agrega `waiterName`, consulta aparte para
+  no arrastrar `pinHash`), "N PERS"; reimprimir pide confirmación en el pie (5 s).
+  **Tiempos de alerta** por estación (alimentos / bebidas) viven en el servidor
+  (`GET/PUT /api/pass/settings`, `restaurant_settings.pass_alert_thresholds` jsonb,
+  SQL crudo con defaults si falta la columna; socket `pass:settings`) y van en cada
+  `PassTicket.alert`; también son el corte de "a tiempo" de las métricas.
+  **Sin conexión:** `APIService` prueba el dominio público y, si no hay RED (no un
+  error del servidor), el del restaurante `http://192.168.0.152:4000` (puerto
+  publicado en el `docker-compose.override.yml`; `BRUMA-Dispatch-Info.plist` permite
+  http local). Sin ninguno: el tablero se queda (último fetch cacheado en disco) y
+  las marcas van a una cola en `UserDefaults` que se manda en orden al volver
+  (relojito amarillo en la palomita). Ojo: sin internet el server del restaurante
+  tampoco alcanza Neon; el respaldo sirve de verdad hasta la fase 2 de
+  `docs/OFFLINE_PLAN.md`.
 - **`print-server/`** — servidor Node para impresión de comandas/tickets
   (Docker + túnel ngrok).
 - **Servidor de producción** (`ssh bruma`): Docker Compose con
@@ -213,6 +234,22 @@ solo aplica si tiene pasos; si no, cae al siguiente. Los editores viven en
 usan `<FlowEditor>` con `allowedStepTypes` limitado a los 4 tipos normalizados.
 `GET /api/categories` marca `hasCustomFlow` tanto en la categoría como en cada
 subcategoría.
+
+**Comanda = IMAGEN (Montserrat), con respaldo a texto.** `print-server/comandaImage.js`
+dibuja cada ticket de estación con sharp/Pango y lo manda como raster (GS v 0 en franjas
+de 128 renglones). Qué se imprime lo arma `buildComandaModel` en `server.js` con las
+MISMAS reglas que `buildComandaTicket` (el de texto): si cambias una regla, cambia las
+dos. Si el dibujo falla, ESA estación sale en texto; `COMANDA_TEXT_MODE=1` fuerza
+texto. La fuente está en `print-server/fonts/` (OFL) y se carga con `FONTCONFIG_FILE`
+(Alpine no trae fuentes). **En macOS el sharp precompilado usa CoreText e ignora esa
+fuente**: probar en Docker (`POST /print-comanda/preview` → PNG;
+`POST /print-comanda/test` → muestra en la impresora de TICKETS, no en cocina). El
+dibujo recorta cada texto a la tinta: por eso cantidad y nombre van en renglones
+armados a mano con un "puntal" blanco (`renderLine`) — si no, un acento desalinea.
+**Envío de comandas = `streamToPrinter`:** contesta al api-server al conectar (espera
+máx. 8 s y luego REINTENTA → comanda doble) y nunca corta a media transmisión (antes
+había un `destroy` fijo a 5 s; una mesa grande son ~250 KB y ~7 s). La reimpresión
+(`isReprint`) pone franja negra "REIMPRESIÓN" en cada estación.
 
 **Comanda de cocina — nombre del item:** `api-server/src/lib/kitchenPrint.ts`
 (`printKitchenComanda`, la ruta canónica de impresión) arma el nombre así:
@@ -369,6 +406,12 @@ padding solo la engorda. Se coloca con coordenadas de pantalla (borde de arriba 
 teclado − 12 pt). Tiene que ser overlay: como hijo del `ZStack` recorría la página
 hacia arriba. Solo aparece si el teclado en pantalla mide > 200 pt (con teclado
 físico no sale) y al bajar el teclado se suelta el foco.
+
+**Métricas de cocina:** `GET /api/kitchen/metrics?from&to&station` (api-server,
+`lib/kitchenMetrics.ts`) lo usan la tab Cocina del Pase y `/kitchen` del dashboard (que
+le pega directo al api-server con `getApiUrl()`), así nunca difieren. Unidad = la
+RONDA como el Pase (huecos de 30 s); tiempo = `delivered_at − created_at`; se ignoran
+<0 o >90 min; la pausa no se descuenta. Datos desde el 18 dic 2026.
 
 **Mesas unidas en Cards = una tarjeta** (`TableSelectionView.cardTables` /
 `mergedMembers`), igual que `MergedTableChip` en el mapa.

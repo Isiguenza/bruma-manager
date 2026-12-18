@@ -334,8 +334,21 @@ router.get("/orders", async (req, res) => {
       beverageFlowIds = new Set(flows.map((f) => f.productId));
     }
 
+    // Nombre del mesero (quien abrió la orden) para la tarjeta del Pase. Consulta
+    // aparte con solo id+nombre: un `with: { user }` arrastraría pinHash.
+    const userIds = Array.from(new Set(orders.map((o) => o.userId).filter(Boolean))) as string[];
+    const waiterNames = new Map<string, string>();
+    if (userIds.length > 0) {
+      const users = await db
+        .select({ id: schema.userProfiles.id, name: schema.userProfiles.name })
+        .from(schema.userProfiles)
+        .where(inArray(schema.userProfiles.id, userIds));
+      for (const u of users) if (u.name) waiterNames.set(u.id, u.name);
+    }
+
     const serialized = orders.map((o) => ({
       ...o,
+      waiterName: (o.userId && waiterNames.get(o.userId)) || null,
       items: (o.items || []).map((it: any) => ({
         ...it,
         isBeverage:
@@ -1279,6 +1292,7 @@ router.post("/orders/:id/reprint-comanda", async (req, res) => {
       guestCount: order.guestCount,
       isDelivery: !order.tableId,
       isPractice: order.isPractice,
+      isReprint: true,
       items: activeItems.map((item: any) => ({
         orderItemId: item.id,
         productId: item.productId,
