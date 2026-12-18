@@ -811,6 +811,16 @@ fila) si ya no existe. Si aparece ese error de nuevo, típicamente es porque
 falta actualizar la publishable key del lado del frontend (ver nota de la web
 pública arriba), no porque falte volver a aplicar este fix.
 
+## Mercado Pago (terminal Point)
+
+La cuenta dueña de la terminal es `FGAFHDCBE67380` (user id `3303925845`); si
+`GET https://api.mercadopago.com/users/me` con `MERCADOPAGO_ACCESS_TOKEN` dice
+`CHAVA_ME`, es el token equivocado (cuenta personal, sin cobros de terminal). Los
+cobros de terminal salen de `/v1/payments/search` con
+`point_of_interaction.type = "POINT"`. No hay endpoint del "resumen" que imprime la
+terminal. Plan guardado (sin empezar) de terminal integrada para pedidos para llevar:
+`docs/TERMINAL_MP_PLAN.md`.
+
 ## WhatsApp (notificaciones de pedidos + auto-respuesta)
 
 `api-server/src/lib/whatsapp.ts` manda plantillas aprobadas de Meta Cloud API en
@@ -869,6 +879,15 @@ con claves duplicadas y **tumbaba la app a media comanda** (crash reports del 3
 y 4 de octubre, `EXC_BREAKPOINT` en `_NativeDictionary.merge(trappingOnDuplicates:)`).
 Regla general: en este ViewModel nunca uses `Dictionary(uniqueKeysWithValues:)`
 sobre datos que vienen de red o del carrito — usa `uniquingKeysWith:`.
+
+## Backend: la API no tiene auth (todavía)
+
+`middleware/auth.ts` deja pasar todo y `api.cocinabruma.com.mx` es pública. Mientras
+no haya token por dispositivo: **toda respuesta con filas de `user_profiles` pasa por
+`publicEmployee()`** (`lib/publicEmployee.ts`, quita `pinHash`/`passwordHash`). Un hash
+de PIN de 4 dígitos se rompe en minutos; antes `GET /api/employees` y un
+`/employees/debug` los regresaban a cualquiera. `verify-pin` corta con 429 tras 15
+fallos en 10 min por IP (en memoria) y nunca escribe el PIN en logs.
 
 ## Backend: rooms de socket
 

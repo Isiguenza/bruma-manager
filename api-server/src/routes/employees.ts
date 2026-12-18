@@ -2,6 +2,7 @@ import { Router } from "express";
 import { db, schema } from "../db";
 import { eq } from "drizzle-orm";
 import bcrypt from "bcrypt";
+import { publicEmployee } from "../lib/publicEmployee";
 
 const router = Router();
 
@@ -20,7 +21,7 @@ router.get("/employees", async (req, res) => {
       where: whereConditions.length > 0 ? whereConditions[0] : undefined,
     });
 
-    res.json(employeesList);
+    res.json(employeesList.map(publicEmployee));
   } catch (error) {
     console.error("Error fetching employees:", error);
     res.status(500).json({ error: "Error al obtener empleados" });
@@ -40,7 +41,7 @@ router.get("/employees/:id", async (req, res) => {
       return res.status(404).json({ error: "Empleado no encontrado" });
     }
 
-    res.json(employee);
+    res.json(publicEmployee(employee));
   } catch (error) {
     console.error("Error fetching employee:", error);
     res.status(500).json({ error: "Error al obtener empleado" });
@@ -71,7 +72,7 @@ router.post("/employees", async (req, res) => {
       })
       .returning();
 
-    res.json(newEmployee);
+    res.json(publicEmployee(newEmployee));
   } catch (error) {
     console.error("Error creating employee:", error);
     res.status(500).json({ error: "Error al crear empleado" });
@@ -102,7 +103,7 @@ router.patch("/employees/:id", async (req, res) => {
       return res.status(404).json({ error: "Empleado no encontrado" });
     }
 
-    res.json(updatedEmployee);
+    res.json(publicEmployee(updatedEmployee));
   } catch (error) {
     console.error("Error updating employee:", error);
     res.status(500).json({ error: "Error al actualizar empleado" });
