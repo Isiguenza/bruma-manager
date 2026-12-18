@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { db, schema } from "../db";
-import { eq, and, or, isNull, desc, sql } from "drizzle-orm";
+import { eq, and, or, isNull, desc, sql, ne } from "drizzle-orm";
 import { emitTableUpdated, emitTableLayoutUpdated, emitTableMerged, emitTableUnmerged } from "../sockets/events";
 import { findActiveMergeForTable, unmergeByTableId } from "../lib/tableMerges";
 
@@ -40,8 +40,14 @@ router.get("/tables", async (req, res) => {
       status
         ? db.query.tables.findMany({ where: eq(schema.tables.status, status as any) })
         : db.query.tables.findMany(),
+      // Orden activa = pago pendiente y NO cancelada: una orden cancelada se queda
+      // con paymentStatus "pending" para siempre, y contarla dejaba mesas libres
+      // con "orden activa" (el iPad no dejaba unirlas: "2 mesas con orden activa").
       db.query.orders.findMany({
-        where: eq(schema.orders.paymentStatus, "pending"),
+        where: and(
+          eq(schema.orders.paymentStatus, "pending"),
+          ne(schema.orders.status, "cancelled")
+        ),
       }),
     ]);
     console.log(`📋 Pending orders found: ${pendingOrders.length}`);
@@ -109,7 +115,8 @@ router.get("/tables/:id", async (req, res) => {
       const activeOrders = await db.query.orders.findMany({
         where: and(
           eq(schema.orders.tableId, table.id),
-          eq(schema.orders.paymentStatus, "pending")
+          eq(schema.orders.paymentStatus, "pending"),
+          ne(schema.orders.status, "cancelled")
         ),
         limit: 1,
       });

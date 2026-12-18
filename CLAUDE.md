@@ -903,6 +903,13 @@ web) — el broadcast es del backend, no punto-a-punto.
 hay que pedir el detalle o ajustar el endpoint, no asumir que el campo del
 listado es confiable.
 
+**Orden cancelada = `paymentStatus` sigue en `"pending"` para siempre.** "Orden
+activa de una mesa" es pago pendiente **y** `status <> 'cancelled'`
+(`routes/tables.ts`, lista y detalle). Sin el segundo filtro, cada mesa libre traía
+una orden cancelada como `activeOrder` y el iPad no dejaba unir mesas ("No puedes
+unir 2 mesas con orden activa"). Cualquier consulta nueva de "cuentas abiertas" debe
+excluir canceladas.
+
 **Handlers de `order:updated`/`rush`/`hold` en POSViewModel: aplicar el
 payload, no refetch en bloque.** Con 2+ iPads suscritos a `room:pos`/
 `room:tables`, cualquier acción en cualquiera de los dos dispara el evento en
