@@ -328,7 +328,7 @@ class POSViewModel: ObservableObject {
 
     /// Restaura un cobro parqueado para la mesa (si existe) y reabre el cobro.
     func restoreParkedPaymentIfNeeded(tableId: String) {
-        guard let parked = parkedPayments[tableId] else { return }
+        guard let parked = parkedPayments[tableId], currentOrderPayingBy == nil else { return }
         paymentMethod = "cash"
         cashReceived = parked.cashReceived
         tipPercentage = parked.tipPercentage
@@ -747,6 +747,7 @@ class POSViewModel: ObservableObject {
     init() {
         restoreSession()
         setupSocketCallbacks()
+        setupPresencePublishing()
         socketService.connect()
         setupSyncEngine()
         setupOnlineOrderReconciliation()
@@ -810,11 +811,111 @@ class POSViewModel: ObservableObject {
             .store(in: &cancellables)
     }
     
+    // MARK: - Presencia (quién está en qué mesa / quién cobra)
+
+    /// Lo que los OTROS iPads tienen abierto (sin este). Llega por `presence:sync`.
+    @Published private(set) var otherDevicesPresence: [DevicePresence] = []
+
+    /// Avisa a los demás qué mesa tiene abierta este iPad y qué cuenta cobra.
+    /// Solo se manda cuando cambia (SocketService compara con lo último enviado).
+    private func setupPresencePublishing() {
+        Publishers.CombineLatest4($currentScreen, $selectedTable.map { $0?.id }, $showingPayment, $currentOrderId)
+            .combineLatest($employeeName)
+            .debounce(for: .milliseconds(250), scheduler: RunLoop.main)
+            .sink { [weak self] _ in self?.publishPresence() }
+            .store(in: &cancellables)
+    }
+
+    private func publishPresence() {
+        let onPOS = currentScreen == .pos
+        socketService.emitPresence(
+            by: employeeName,
+            tableId: onPOS ? selectedTable?.id : nil,
+            payingOrderId: onPOS && showingPayment ? currentOrderId : nil
+        )
+    }
+
+    /// Quién (otro iPad) está cobrando la cuenta abierta en este, si alguien.
+    var currentOrderPayingBy: String? {
+        guard let orderId = currentOrderId else { return nil }
+        return otherDevicesPresence.first { $0.payingOrderId == orderId }.map(\.displayName)
+    }
+
+    /// Etiqueta para la tarjeta/chip de una mesa: "Cobrando · Ana" o "Ana, Luis".
+    func presenceBadge(for table: Table) -> TablePresenceBadge? {
+        let orderId = table.activeOrder?.id
+        if let payer = otherDevicesPresence.first(where: {
+            $0.payingOrderId != nil && ($0.payingOrderId == orderId || $0.tableId == table.id)
+        }) {
+            return TablePresenceBadge(label: "Cobrando · \(payer.displayName)", isPaying: true)
+        }
+        let names = otherDevicesPresence.filter { $0.tableId == table.id }.map(\.displayName)
+        guard !names.isEmpty else { return nil }
+        return TablePresenceBadge(label: names.joined(separator: ", "), isPaying: false)
+    }
+
+    private func applyPresenceSync(_ rows: [[String: Any]]) {
+        func str(_ v: Any?) -> String? {
+            guard let s = v as? String, !s.isEmpty else { return nil }
+            return s
+        }
+        let next = rows.compactMap { row -> DevicePresence? in
+            guard let deviceId = str(row["deviceId"]), deviceId != SocketService.deviceId else { return nil }
+            return DevicePresence(deviceId: deviceId, by: str(row["by"]),
+                                  tableId: str(row["tableId"]), payingOrderId: str(row["payingOrderId"]))
+        }
+        if next != otherDevicesPresence { otherDevicesPresence = next }
+    }
+
+    /// `table:updated` ya armado por el servidor (cuenta activa + unión): se
+    /// aplica directo, sin pedir nada. Antes cada iPad hacía ~3 GET por evento.
+    private func applyTableSnapshot(_ dict: [String: Any]) -> Bool {
+        guard dict["enriched"] as? Bool == true,
+              let data = try? JSONSerialization.data(withJSONObject: dict) else { return false }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard let table = try? decoder.decode(Table.self, from: data) else { return false }
+        if let index = tables.firstIndex(where: { $0.id == table.id }) {
+            if table.active {
+                tables[index] = table
+            } else {
+                tables.remove(at: index)
+            }
+        } else if table.active {
+            tables.append(table)
+        }
+        if table.activeOrder?.status == "ready" {
+            tablesWithReadyItems.insert(table.id)
+        } else {
+            tablesWithReadyItems.remove(table.id)
+        }
+        // Otro iPad abrió la cuenta de la mesa que ESTE tiene abierta (primera
+        // ronda: `POST /orders` no manda `order:updated`). Sin esto el carrito no
+        // mostraba lo comandado y, al mandar desde aquí, se creaba una SEGUNDA
+        // cuenta en la misma mesa. Solo el iPad que tiene la mesa abierta pide red.
+        if currentScreen == .pos, selectedTable?.id == table.id, tableTickets == nil,
+           let activeId = table.activeOrder?.id, activeId != currentOrderId,
+           !isSyncingCartToServer {
+            Task { await refreshOrderFromSocket() }
+        }
+        return true
+    }
+
     private func setupSocketCallbacks() {
-        socketService.onTableUpdated = { [weak self] tableId in
+        socketService.onPresenceSync = { [weak self] rows in
+            Task { @MainActor in self?.applyPresenceSync(rows) }
+        }
+
+        socketService.onTableUpdated = { [weak self] dict in
             Task { @MainActor in
-                await self?.refreshTable(tableId: tableId)
-                await self?.refreshReadyItemsAndDelivery()
+                guard let self, let tableId = dict["id"] as? String else { return }
+                if self.applyTableSnapshot(dict) { return }
+                // Servidor viejo (fila cruda): como antes, pero sin delivery
+                // (una mesa no cambia pedidos para llevar).
+                await self.refreshTable(tableId: tableId)
+                if let readyIds = try? await APIService.shared.fetchTablesWithReadyItems() {
+                    self.tablesWithReadyItems = readyIds
+                }
             }
         }
 
@@ -938,12 +1039,20 @@ class POSViewModel: ObservableObject {
             }
         }
         
-        socketService.onOrderPaid = { [weak self] orderId in
+        socketService.onOrderPaid = { [weak self] orderId, tableId in
             Task { @MainActor in
-                self?.emitCustomerDisplayState(mode: "idle", force: true)
-                self?.showToast("Orden cobrada")
-                await self?.refreshOrderFromSocket()
-                await self?.refreshReadyItemsAndDelivery()
+                guard let self else { return }
+                self.emitCustomerDisplayState(mode: "idle", force: true)
+                self.showToast("Orden cobrada")
+                // Solo lo que de verdad cambió: la mesa llega aparte por
+                // `table:updated`; aquí, la cuenta abierta (si es esta) y los
+                // pedidos para llevar (si fue uno de esos).
+                if self.currentOrderId == orderId || (tableId != nil && tableId == self.selectedTable?.id) {
+                    await self.refreshOrderFromSocket()
+                }
+                if tableId == nil {
+                    await self.refreshReadyItemsAndDelivery()
+                }
             }
         }
 
@@ -976,6 +1085,8 @@ class POSViewModel: ObservableObject {
                 self?.productsWithoutFlowGraph.removeAll()
                 await self?.reconcilePendingOnlineOrders()
                 await self?.refreshReadyItemsAndDelivery()
+                await self?.resyncAfterGap()
+                await self?.refreshTables()
             }
         }
         
@@ -1444,10 +1555,48 @@ class POSViewModel: ObservableObject {
                 // servidor: reemplazar el carrito completo lo borraba en silencio.
                 cart = allItems + cart.filter { !$0.sentToKitchen && $0.itemId == nil }
                 applyPromotions()
+            } else if let closedId = currentOrderId, !APIService.shared.wasOrderClosedHere(closedId) {
+                // La mesa ya no tiene cuenta abierta y la que teníamos no la
+                // cerramos nosotros: la cobró o canceló otro iPad.
+                handleOrderClosedElsewhere(message: nil)
             }
         } catch {
             print("Error refreshing order from socket: \(error)")
         }
+    }
+
+    /// La cuenta abierta en este iPad se cobró o canceló en otro. Antes el carrito
+    /// se quedaba con la cuenta muerta: si el mesero seguía comandando, los
+    /// platillos caían en una cuenta cobrada (salían a cocina y nunca se
+    /// cobraban) y la mesa quedaba "ocupada" sin cuenta. Ahora: lo no enviado se
+    /// conserva como cuenta nueva; si no hay nada, se regresa a Mesas.
+    @MainActor
+    func handleOrderClosedElsewhere(message: String?) {
+        let tableLabel = selectedTable.map { "Mesa \($0.number)" } ?? "La cuenta"
+        let unsent = cart.filter { !$0.sentToKitchen && $0.itemId == nil }
+        // Si ya se había salido de esa mesa, solo se limpia en silencio.
+        guard currentScreen == .pos else {
+            currentOrderId = nil
+            currentOrderNumber = nil
+            cart = unsent // queda como borrador de la mesa (o se limpia si no hay)
+            Task { await refreshTables() }
+            return
+        }
+        resetPaymentState()
+        currentOrderId = nil
+        currentOrderNumber = nil
+        if let tableId = selectedTable?.id { parkedPayments[tableId] = nil }
+        if unsent.isEmpty {
+            cart = []
+            showToast(message ?? "La cuenta de \(tableLabel) se cerró en otro iPad", isError: true)
+            if currentScreen == .pos { handleBackToTables() }
+        } else {
+            // currentOrderId = nil → el didSet de `cart` lo guarda como borrador.
+            cart = unsent
+            applyPromotions()
+            showToast(message ?? "\(tableLabel) se cerró en otro iPad. Lo que no habías mandado quedó como cuenta nueva.", isError: true)
+        }
+        Task { await refreshTables() }
     }
 
     /// Aplica un payload de `order:updated` directo al estado local — evita el
@@ -1605,7 +1754,7 @@ class POSViewModel: ObservableObject {
                 // relanzar la app se saltea ambos, así que sin esto quedaría
                 // atorado en `false` y handleSendToKitchen bloquearía aunque la
                 // caja sí esté abierta.
-                cashRegisterOpen = (try? await APIService.shared.checkCashRegister()) ?? false
+                await refreshCashRegisterSilently()
                 // Sessions saved before the role was tracked (or restored from
                 // an older app version) won't have pos_employeeRole yet — back
                 // it off the employees list so "Editar mapa" isn't stuck hidden.
@@ -1651,16 +1800,34 @@ class POSViewModel: ObservableObject {
     func refreshCashRegisterStatus() {
         checkingRegister = true
         Task {
-            cashRegisterOpen = (try? await APIService.shared.checkCashRegister()) ?? false
+            await refreshCashRegisterSilently()
             checkingRegister = false
         }
+    }
+
+    /// Pregunta al servidor si hay caja abierta. Una falla de RED no cambia nada:
+    /// antes `try? … ?? false` dejaba la caja "cerrada" con cualquier timeout y
+    /// solo un evento de socket `cash_register:opened` la reabría — si ese evento
+    /// se perdía, el iPad decía "Caja cerrada" hasta reiniciar la app (y se perdía
+    /// la comanda a medio armar). Regresa el valor nuevo, o `nil` si no se supo.
+    @discardableResult
+    func refreshCashRegisterSilently() async -> Bool? {
+        guard let isOpen = try? await APIService.shared.checkCashRegister() else { return nil }
+        cashRegisterOpen = isOpen
+        return isOpen
+    }
+
+    /// Volvió la conexión / la app al frente / poll de respaldo: re-sincroniza lo
+    /// que un evento de socket perdido pudo dejar viejo (caja y mesa abierta).
+    func resyncAfterGap() async {
+        await refreshCashRegisterSilently()
+        if currentScreen == .pos { await refreshOrderFromSocket() }
     }
 
     func handleOpenComanda() {
         checkingRegister = true
         Task {
-            let isOpen = (try? await APIService.shared.checkCashRegister()) ?? false
-            cashRegisterOpen = isOpen
+            let isOpen = await refreshCashRegisterSilently() ?? cashRegisterOpen
             checkingRegister = false
             // Ya no bloquea el login si la caja está cerrada — solo informa
             // (banner en idleView). El bloqueo real pasa a handleSendToKitchen,
@@ -1749,6 +1916,7 @@ class POSViewModel: ObservableObject {
             Task { @MainActor [weak self] in
                 print("🔄 Backup poll (WebSocket handles real-time)")
                 await self?.refreshTables()
+                await self?.resyncAfterGap()
             }
         }
     }
@@ -1991,6 +2159,9 @@ class POSViewModel: ObservableObject {
         
         if table.isOccupied {
             // Load existing order for this table
+            // Se lee ANTES de vaciar el carrito: `cart = []` con esta mesa ya
+            // seleccionada borraría su borrador.
+            let pendingDraft = CartDraftStore.load(CartDraftStore.tableKey(table.id))
             Task {
                 loading = true
                 selectedTable = table
@@ -2042,15 +2213,29 @@ class POSViewModel: ObservableObject {
                                 }
                             }
                         }
-                        cart = allItems
+                        // + lo que se capturó y no se mandó antes de cerrar la app.
+                        let restored = Self.unsentDraftItems(pendingDraft)
+                        cart = allItems + restored
                         applyPromotions()
                         guestCount = mainOrder.guestCount ?? 1
+                        if !restored.isEmpty { showToast("Mesa \(table.number) · \(restored.count) platillo\(restored.count == 1 ? "" : "s") sin mandar recuperado\(restored.count == 1 ? "" : "s")") }
                         print("🛒 Cart final: \(cart.count) items, guestCount: \(guestCount)")
                     } else {
                         print("⚠️ No hay órdenes activas para esta mesa")
+                        let restored = Self.unsentDraftItems(pendingDraft)
+                        if !restored.isEmpty {
+                            cart = restored
+                            applyPromotions()
+                            showToast("Borrador restaurado")
+                        }
                     }
                 } catch {
                     print("❌ Error loading table orders: \(error)")
+                    // No se pudo cargar la cuenta: el borrador no se pierde.
+                    if let pendingDraft {
+                        CartDraftStore.save(pendingDraft, key: CartDraftStore.tableKey(table.id))
+                        tablesWithDraft = CartDraftStore.tableIdsWithDrafts()
+                    }
                 }
 
                 currentScreen = .pos
@@ -2084,6 +2269,12 @@ class POSViewModel: ObservableObject {
     }
 
     // MARK: - Tickets separados de la mesa
+
+    /// Platillos de un borrador que todavía no existen en el servidor (un
+    /// borrador viejo pudo guardarse con items ya enviados).
+    static func unsentDraftItems(_ draft: CartDraft?) -> [CartItem] {
+        (draft?.items ?? []).filter { !$0.sentToKitchen && $0.itemId == nil }
+    }
 
     static func hasSplitTickets(_ orders: [Order]) -> Bool {
         orders.count > 1 && orders.contains { $0.splitGroupId != nil }
@@ -2408,20 +2599,33 @@ class POSViewModel: ObservableObject {
     /// llevar" en curso — p.ej. modo práctica o consumo de empleado, que no
     /// necesitan recuperación).
     private var activeDraftKey: String? {
-        guard currentOrderId == nil, !isPracticeMode, !isEmployeeOrder else { return nil }
-        if let table = selectedTable { return CartDraftStore.tableKey(table.id) }
-        if currentScreen == .pos, !customerName.isEmpty { return CartDraftStore.takeoutKey }
+        guard !isPracticeMode, !isEmployeeOrder else { return nil }
+        // Mesa: también con cuenta ya abierta (se guarda solo lo NO enviado,
+        // ver `pendingDraftItems`). Con tickets separados no: cada ticket lleva
+        // lo suyo en `unsentByTicket`.
+        if let table = selectedTable {
+            return tableTickets == nil ? CartDraftStore.tableKey(table.id) : nil
+        }
+        if currentOrderId == nil, currentScreen == .pos, !customerName.isEmpty { return CartDraftStore.takeoutKey }
         return nil
+    }
+
+    /// Lo que se perdería si se cierra la app: comanda nueva = todo el carrito;
+    /// cuenta abierta = solo lo capturado y no mandado (lo demás ya está en el
+    /// servidor y se recarga solo).
+    private var pendingDraftItems: [CartItem] {
+        currentOrderId == nil ? cart : cart.filter { !$0.sentToKitchen && $0.itemId == nil }
     }
 
     private func persistDraftIfNeeded() {
         guard let key = activeDraftKey else { return }
-        if cart.isEmpty {
+        let pending = pendingDraftItems
+        if pending.isEmpty {
             CartDraftStore.clear(key)
         } else {
             let isTakeout = selectedTable == nil
             let draft = CartDraft(
-                items: cart,
+                items: pending,
                 guestCount: guestCount,
                 savedAt: Date(),
                 customerName: isTakeout ? customerName : nil,
@@ -2452,8 +2656,11 @@ class POSViewModel: ObservableObject {
     /// el carrito EN MEMORIA de la pantalla actual sí sigue ahí por diseño
     /// de `SessionLockMonitor`; esto solo afecta la recuperación al navegar).
     func purgeDraftsOnLock() {
-        CartDraftStore.clearAll()
-        tablesWithDraft = []
+        // Antes borraba TODOS los borradores al bloquear — y la app se bloquea
+        // también al irse al fondo, así que cerrarla/abrirla perdía la comanda
+        // que justo se quería recuperar. Ahora solo caducan los viejos.
+        CartDraftStore.pruneExpired()
+        tablesWithDraft = CartDraftStore.tableIdsWithDrafts()
     }
 
     func handleSelectDeliveryOrder(_ order: Order) {
@@ -3414,8 +3621,8 @@ class POSViewModel: ObservableObject {
                 applyPromotions()
                 guestCount = mainOrder.guestCount ?? 1
             } else {
-                // No active orders, clear cart
-                cart = []
+                // No active orders: queda solo lo no enviado (si hay).
+                cart = cart.filter { !$0.sentToKitchen && $0.itemId == nil }
                 currentOrderId = nil
                 currentOrderNumber = nil
             }
@@ -3646,14 +3853,37 @@ class POSViewModel: ObservableObject {
             print("⚠️ handleSendToKitchen: already submitting, ignoring")
             return
         }
+        // Otro iPad está cobrando esta cuenta: lo que se mande ahora no entraría
+        // en ese cobro (saldría a cocina sin cobrarse).
+        if let payer = currentOrderPayingBy {
+            showToast("\(payer) está cobrando esta cuenta. Espera a que termine para mandar más.", isError: true)
+            return
+        }
 
         // Modo Práctica es la única excepción: por diseño nunca toca caja
         // (no se cobra, no aparece en corte), así que no tiene sentido
         // bloquearlo por esto.
-        guard cashRegisterOpen || isPracticeMode else {
-            showToast("Caja cerrada. Abre la caja para poder comandar.", isError: true)
+        // El estado local de la caja puede estar viejo (evento de socket
+        // perdido, timeout): antes de negar, se pregunta al servidor. Si no hay
+        // red para saberlo, se manda igual — el servidor también exige caja
+        // abierta (409) y ese error sí se muestra.
+        if !cashRegisterOpen && !isPracticeMode {
+            submitting = true
+            Task {
+                let live = await refreshCashRegisterSilently()
+                submitting = false
+                if live == false {
+                    showToast("Caja cerrada. Abre la caja para poder comandar.", isError: true)
+                } else {
+                    performSendToKitchen(course: course)
+                }
+            }
             return
         }
+        performSendToKitchen(course: course)
+    }
+
+    private func performSendToKitchen(course: Int?) {
 
         let unsentItems = cart.filter { !$0.sentToKitchen && (course == nil || $0.course == course) }
         guard !unsentItems.isEmpty else { return }
@@ -3665,6 +3895,23 @@ class POSViewModel: ObservableObject {
         Task {
             defer { isSyncingCartToServer = false }
             do {
+                // Primera ronda desde aquí, pero otro iPad pudo abrir la cuenta de
+                // esta mesa mientras tanto (aviso de socket perdido/tardío): se
+                // suma a esa cuenta en vez de crear una SEGUNDA en la misma mesa.
+                // Una consulta solo en la primera ronda; práctica no (la mesa
+                // PRACTICA la comparten todos a propósito).
+                var joinedExistingOrder = false
+                if currentOrderId == nil, !isPracticeMode, !isEmployeeOrder, tableTickets == nil,
+                   let table = selectedTable,
+                   let live = try? await APIService.shared.fetchOrdersByTable(tableId: table.id),
+                   let existing = live.first(where: {
+                       $0.paymentStatus != "paid" && !["completed", "cancelled"].contains($0.status) && $0.splitGroupId == nil
+                   }) {
+                    currentOrderId = existing.id
+                    currentOrderNumber = existing.orderNumber
+                    joinedExistingOrder = true
+                }
+
                 if let orderId = currentOrderId {
                     // Add items to existing order
                     let itemDicts = itemDicts(for: unsentItems)
@@ -3735,6 +3982,13 @@ class POSViewModel: ObservableObject {
                 let scopeLabel = course.map { "Tiempo \($0)" } ?? "cocina"
                 showToast("Enviado a \(scopeLabel) (\(unsentItems.count) items)")
                 clearActiveDraft()
+                if joinedExistingOrder {
+                    // Trae lo que el otro iPad ya había mandado a esta cuenta.
+                    Task {
+                        try? await Task.sleep(nanoseconds: 300_000_000)
+                        await self.refreshOrderFromSocket()
+                    }
+                }
             } catch let error as APIError where error == .offlineQueued {
                 // Offline: items are queued for sync, mark local state (respeta tiempo)
                 for i in cart.indices {
@@ -3744,6 +3998,14 @@ class POSViewModel: ObservableObject {
                 }
                 showToast("📴 Guardado offline — se enviará a cocina automáticamente")
                 clearActiveDraft()
+            } catch APIError.orderClosed {
+                // Otro iPad cobró/canceló la cuenta mientras esta la tenía abierta.
+                handleOrderClosedElsewhere(
+                    message: "Esa cuenta ya se cerró en otro iPad. Lo que no habías mandado sigue aquí: mándalo de nuevo para abrir cuenta nueva."
+                )
+            } catch APIError.badRequest(let message) where message.hasPrefix("Caja cerrada") {
+                cashRegisterOpen = false
+                showToast(message, isError: true)
             } catch {
                 print("❌ [handleSendToKitchen] ERROR: \(error)")
                 print("❌ [handleSendToKitchen] ERROR localized: \(error.localizedDescription)")
@@ -3914,6 +4176,10 @@ class POSViewModel: ObservableObject {
     // MARK: - Checkout / Payment
     
     func handleCheckout() {
+        if let payer = currentOrderPayingBy {
+            showToast("\(payer) ya está cobrando esta cuenta en otro iPad.", isError: true)
+            return
+        }
         guard !cart.isEmpty else {
             showToast("El carrito está vacío", isError: true)
             return
@@ -5419,7 +5685,8 @@ enum CartDraftStore {
     }
 
     static func load(_ key: String) -> CartDraft? {
-        loadAll()[key]
+        guard let draft = loadAll()[key], Date().timeIntervalSince(draft.savedAt) < maxAge else { return nil }
+        return draft
     }
 
     static func save(_ draft: CartDraft, key: String) {
@@ -5436,6 +5703,15 @@ enum CartDraftStore {
 
     static func clearAll() {
         UserDefaults.standard.removeObject(forKey: storageKey)
+    }
+
+    /// Un borrador de más de 8 h es de otro turno: se descarta.
+    static let maxAge: TimeInterval = 8 * 3600
+
+    static func pruneExpired() {
+        let all = loadAll()
+        let fresh = all.filter { Date().timeIntervalSince($0.value.savedAt) < maxAge }
+        if fresh.count != all.count { saveAll(fresh) }
     }
 
     /// Ids de mesa (server id) con borrador guardado — para el badge
@@ -6157,4 +6433,25 @@ extension POSViewModel {
         Haptics.success()
         showToast("Premio canjeado: \(item.productName)")
     }
+}
+
+
+// MARK: - Presencia entre iPads
+
+struct DevicePresence: Equatable {
+    let deviceId: String
+    let by: String?
+    let tableId: String?
+    let payingOrderId: String?
+
+    /// Primer nombre (las tarjetas son chicas).
+    var displayName: String {
+        guard let by, let first = by.split(separator: " ").first else { return "Otro iPad" }
+        return String(first)
+    }
+}
+
+struct TablePresenceBadge: Equatable {
+    let label: String
+    let isPaying: Bool
 }

@@ -71,6 +71,9 @@ final class OrdersViewModel: ObservableObject {
     /// Pausa optimista por orden (valor + momento del toque).
     private var holdOverride: [String: (onHold: Bool, at: Date)] = [:]
     private var snapshots: [String: Snapshot] = [:]
+    /// Por qué se cerró una orden fuera del Pase (llega por socket antes del
+    /// refetch que la quita del board): orderId → "COBRADA" / "CANCELADA".
+    private var closedReasons: [String: String] = [:]
     /// Items que ya sonaron alguna vez. El sonido depende de items nunca
     /// vistos, NO de ids de ronda ni del evento de socket: marcar un platillo,
     /// deshacer o un cambio en el orden del API ya no lo vuelven a disparar.
@@ -171,6 +174,9 @@ final class OrdersViewModel: ObservableObject {
         }
         socket.onOrderUpdated = { [weak self] _ in
             Task { @MainActor in self?.scheduleRefresh() }
+        }
+        socket.onOrderClosed = { [weak self] orderId, reason in
+            Task { @MainActor in self?.closedReasons[orderId] = reason }
         }
         socket.onOrderRush = { [weak self] _ in
             Task { @MainActor in self?.scheduleRefresh() }
@@ -363,7 +369,13 @@ final class OrdersViewModel: ObservableObject {
     }
 
     /// "Deshacer" en la franja de completadas → la ronda vuelve al riel.
+    /// Id de ronda = `<orderId>_<primer raíz>` (los UUID no llevan "_").
+    private static func orderId(ofBatch batchId: String) -> String {
+        String(batchId.prefix { $0 != "_" })
+    }
+
     func undoCompleted(_ completed: CompletedOrder) {
+        guard completed.closedReason == nil else { return }
         recentlyCompleted.removeAll { $0.id == completed.id }
         for id in completed.itemIds {
             deliveredOverride[id] = false
@@ -514,6 +526,7 @@ final class OrdersViewModel: ObservableObject {
         // Una ronda que volvió a tener algo pendiente (falló el POST, o alguien
         // la desmarcó en otro dispositivo) sale de la franja de completadas.
         recentlyCompleted.removeAll { doneById[$0.id] == false }
+        let liveOrderIds = Set(orders.map(\.id))
 
         // Rondas recién completadas: la foto previa tenía algo pendiente y
         // ahora todo está entregado (o la orden ya salió del fetch porque el
@@ -526,13 +539,27 @@ final class OrdersViewModel: ObservableObject {
             } else {
                 doneNow = snap.pendingItemIds.allSatisfy { deliveredOverride[$0] == true }
             }
-            guard doneNow else { continue }
+            if doneNow {
+                recentlyCompleted.insert(
+                    CompletedOrder(id: id, orderNumber: snap.orderNumber, label: snap.label,
+                                   itemIds: snap.pendingItemIds, completedAt: Date()),
+                    at: 0
+                )
+                continue
+            }
+            // Tenía platillos pendientes y su orden ya no viene en el fetch: la
+            // cobraron o cancelaron en caja. Antes la tarjeta se esfumaba sin
+            // explicación y el Pase no sabía si mandarla o no.
+            let orderId = Self.orderId(ofBatch: id)
+            guard doneById[id] == nil, !liveOrderIds.contains(orderId) else { continue }
             recentlyCompleted.insert(
                 CompletedOrder(id: id, orderNumber: snap.orderNumber, label: snap.label,
-                               itemIds: snap.pendingItemIds, completedAt: Date()),
+                               itemIds: snap.pendingItemIds, completedAt: Date(),
+                               closedReason: closedReasons[orderId] ?? "RETIRADA"),
                 at: 0
             )
         }
+        closedReasons = closedReasons.filter { liveOrderIds.contains($0.key) }
 
         // Fotos de las rondas vigentes. Las que ya no vienen en el fetch
         // conservan su última foto solo mientras sigan en la franja.
@@ -552,7 +579,6 @@ final class OrdersViewModel: ObservableObject {
         deliveredOverride = deliveredOverride.filter {
             liveItemIds.contains($0.key) || (pendingItemOps[$0.key] ?? 0) > 0
         }
-        let liveOrderIds = Set(orders.map(\.id))
         holdOverride = holdOverride.filter { liveOrderIds.contains($0.key) }
 
         // Sonido: solo por platillos que nunca habíamos visto.

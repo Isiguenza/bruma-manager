@@ -12,9 +12,13 @@ class SocketService: ObservableObject {
     
     // Callbacks for events
     var onOrderUpdated: (([String: Any]) -> Void)?
-    var onOrderPaid: ((String) -> Void)?
+    /// (orderId, tableId)
+    var onOrderPaid: ((String, String?) -> Void)?
     var onOnlineOrder: (([String: Any]) -> Void)?
-    var onTableUpdated: ((String) -> Void)?
+    /// El payload completo: con `enriched == true` ya trae `activeOrder` y unión.
+    var onTableUpdated: (([String: Any]) -> Void)?
+    /// Lista de quién está en qué mesa y quién cobra qué cuenta (todos los iPads).
+    var onPresenceSync: (([[String: Any]]) -> Void)?
     var onTableLayoutUpdated: (([[String: Any]]) -> Void)?
     var onTableMerged: (([String: Any]) -> Void)?
     var onTableUnmerged: (([String: Any]) -> Void)?
@@ -71,6 +75,10 @@ class SocketService: ObservableObject {
             guard let self else { return }
             self.isConnected = true
             self.joinRooms()
+            // El servidor borra nuestra presencia al desconectarnos: se reenvía.
+            if let last = self.lastPresence {
+                self.socket?.emit("presence:set", last)
+            }
             if self.hasConnectedOnce {
                 self.onReconnect?()
             }
@@ -104,7 +112,7 @@ class SocketService: ObservableObject {
                 return
             }
             print("💰 Order paid: \(orderId)")
-            self?.onOrderPaid?(orderId)
+            self?.onOrderPaid?(orderId, dict["tableId"] as? String)
         }
 
         socket?.on("order:online") { [weak self] data, ack in
@@ -159,7 +167,12 @@ class SocketService: ObservableObject {
                 return
             }
             print("🪑 Table updated: \(tableId)")
-            self?.onTableUpdated?(tableId)
+            self?.onTableUpdated?(dict)
+        }
+
+        socket?.on("presence:sync") { [weak self] data, _ in
+            let dict = data.first as? [String: Any]
+            self?.onPresenceSync?(dict?["devices"] as? [[String: Any]] ?? [])
         }
 
         socket?.on("table:layout:updated") { [weak self] data, ack in
@@ -242,6 +255,21 @@ class SocketService: ObservableObject {
     
     func emitOnlineOrderClaim(orderId: String, by: String?) {
         socket?.emit("online_order:claim", ["orderId": orderId, "deviceId": Self.deviceId, "by": by ?? ""])
+    }
+
+    /// Mesa abierta y cuenta en cobro de ESTE iPad (nil = ninguna). Se manda solo
+    /// cuando cambia; el servidor reparte la lista a todos.
+    private var lastPresence: [String: String]?
+    func emitPresence(by: String?, tableId: String?, payingOrderId: String?, force: Bool = false) {
+        let payload: [String: String] = [
+            "deviceId": Self.deviceId,
+            "by": by ?? "",
+            "tableId": tableId ?? "",
+            "payingOrderId": payingOrderId ?? "",
+        ]
+        guard force || payload != lastPresence else { return }
+        lastPresence = payload
+        if isConnected { socket?.emit("presence:set", payload) }
     }
 
     func emitOnlineOrderRelease(orderId: String) {

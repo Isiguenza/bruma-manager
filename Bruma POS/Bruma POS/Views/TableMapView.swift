@@ -162,6 +162,7 @@ struct TableMapView: View {
                         mergeModeActive: vm.mergeModeActive,
                         editingLayout: vm.editingLayout,
                         hasReadyItems: vm.tablesWithReadyItems.contains(table.id),
+                        presence: vm.presenceBadge(for: table),
                         onSelectTable: { vm.handleSelectTable(table) },
                         onToggleMergeSelection: { vm.toggleMergeSelection(table) },
                         onStartMergeMode: { vm.startMergeMode(preselecting: table) },
@@ -330,6 +331,8 @@ struct TableMapChip: View {
     let mergeModeActive: Bool
     let editingLayout: Bool
     let hasReadyItems: Bool
+    /// Otro iPad en esta mesa / cobrándola (ver `POSViewModel.presenceBadge`).
+    let presence: TablePresenceBadge?
     let onSelectTable: () -> Void
     let onToggleMergeSelection: () -> Void
     let onStartMergeMode: () -> Void
@@ -375,6 +378,11 @@ struct TableMapChip: View {
             }
             if hasReadyItems {
                 mapBadge(icon: "checkmark.circle.fill", text: "LISTO", color: .green)
+            }
+            if let presence {
+                mapBadge(icon: presence.isPaying ? "creditcard.fill" : "person.fill",
+                         text: presence.isPaying ? "COBRANDO" : presence.label.uppercased(),
+                         color: presence.isPaying ? .purple : .blue)
             }
         }
         .padding(.top, 3)

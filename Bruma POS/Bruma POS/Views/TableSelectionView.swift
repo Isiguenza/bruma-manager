@@ -97,6 +97,7 @@ struct TableSelectionView: View {
                                                 mergedMembers: mergedMembers(of: table),
                                                 hasReadyItems: vm.tablesWithReadyItems.contains(table.id),
                                                 hasDraft: vm.tablesWithDraft.contains(table.id),
+                                                presence: vm.presenceBadge(for: table),
                                                 currentTime: currentTime,
                                                 mergeMode: vm.mergeModeActive,
                                                 isSelectedForMerge: vm.selectedForMerge.contains(table.id),
@@ -870,6 +871,8 @@ struct TableCardView: View {
     var mergedMembers: [Table] = []
     let hasReadyItems: Bool
     let hasDraft: Bool
+    /// Otro iPad en esta mesa / cobrándola (ver `POSViewModel.presenceBadge`).
+    var presence: TablePresenceBadge? = nil
     let currentTime: Date
     var mergeMode: Bool = false
     var isSelectedForMerge: Bool = false
@@ -971,6 +974,21 @@ struct TableCardView: View {
                         }
                     }
                     
+                    if let presence {
+                        HStack(spacing: 3) {
+                            Image(systemName: presence.isPaying ? "creditcard.fill" : "person.fill")
+                                .font(.system(size: 9))
+                            Text(presence.label)
+                                .font(.system(size: 10, weight: .bold))
+                                .lineLimit(1)
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background((presence.isPaying ? Color.purple : Color.blue).opacity(0.85))
+                        .clipShape(Capsule())
+                    }
+
                     if table.isOccupied, let activeOrder = table.activeOrder {
                         HStack(spacing: 4) {
                             Circle()

@@ -588,6 +588,29 @@ router.post("/orders", async (req, res) => {
 });
 
 // POST /api/orders/:id/items
+/**
+ * Cuenta cobrada: lo que seguía "en preparación" ya se sirvió (o ya no importa).
+ * Se marca entregado para que no quede colgado en el Pase. `delivered_at` NO se
+ * toca: las métricas de cocina y el estimado de espera solo cuentan lo que el
+ * Pase marcó de verdad.
+ */
+async function closeOutPendingItems(orderId: string) {
+  await db
+    .update(schema.orderItems)
+    .set({ deliveredToTable: true })
+    .where(and(
+      eq(schema.orderItems.orderId, orderId),
+      eq(schema.orderItems.voided, false),
+      eq(schema.orderItems.deliveredToTable, false)
+    ))
+    .catch((e) => console.error("[pay] no se pudieron cerrar los platillos pendientes:", e));
+}
+
+/** Cuenta cobrada, cancelada o reembolsada: ya no acepta platillos. */
+function isOrderClosed(order: { paymentStatus?: string | null; status?: string | null }) {
+  return ["paid", "refunded"].includes(order.paymentStatus ?? "") || order.status === "cancelled";
+}
+
 router.post("/orders/:id/items", async (req, res) => {
   try {
     const { id } = req.params;
@@ -603,6 +626,12 @@ router.post("/orders/:id/items", async (req, res) => {
 
     if (!order) {
       return res.status(404).json({ error: "Orden no encontrada" });
+    }
+    // Otro iPad ya cobró o canceló esta cuenta. Sin esto, un iPad que se quedó
+    // con la mesa abierta metía platillos a una cuenta cerrada: salían a cocina,
+    // nunca se cobraban y la mesa se quedaba "ocupada" sin cuenta.
+    if (isOrderClosed(order)) {
+      return res.status(409).json({ error: "Esta cuenta ya se cerró en otro dispositivo.", code: "ORDER_CLOSED" });
     }
 
     const preparedItems = await prepareOrderItemWrites(id, items);
@@ -1183,6 +1212,9 @@ router.post("/orders/:id/send-to-kitchen", async (req, res) => {
     if (!existingOrder) {
       return res.status(404).json({ error: "Orden no encontrada" });
     }
+    if (isOrderClosed(existingOrder)) {
+      return res.status(409).json({ error: "Esta cuenta ya se cerró en otro dispositivo.", code: "ORDER_CLOSED" });
+    }
 
     // Misma defensa que en POST /api/orders: exige caja abierta salvo Modo
     // Práctica, para clientes desincronizados que se saltaron el gate local.
@@ -1398,8 +1430,12 @@ router.post("/orders/:id/pay", async (req, res) => {
       updates.loyaltyCardId = loyaltyCardId;
     }
 
-    // Only mark as completed for dine-in. Takeout stays in current status (preparing).
-    if (!isTakeout) {
+    // Mesa o cuenta de empleado: cobrar = cerrar. Para llevar se cobra ANTES de
+    // prepararse y se cierra con "Marcar listo". Las de empleado no pasan por ese
+    // flujo: antes se quedaban "preparing" para siempre (hubo 79 en prod, que el
+    // Pase descargaba completas en cada actualización).
+    const closesOnPay = !isTakeout || order.source === "employee";
+    if (closesOnPay) {
       updates.status = "completed";
     }
 
@@ -1409,6 +1445,7 @@ router.post("/orders/:id/pay", async (req, res) => {
       .set(updates)
       .where(eq(schema.orders.id, id))
       .returning();
+    if (closesOnPay) await closeOutPendingItems(id);
     console.log(`[pay] Order updated. discountAmount=${updatedOrder?.discountAmount}, discountName=${updatedOrder?.discountName}`);
 
     // Create cash register transaction
@@ -1615,14 +1652,19 @@ router.post("/orders/:id/pay-split", async (req, res) => {
       updates.loyaltyCardId = loyaltyCardId;
     }
 
-    // Only mark as completed for dine-in. Takeout stays in current status.
-    if (!isTakeout) {
+    // Mesa o cuenta de empleado: cobrar = cerrar. Para llevar se cobra ANTES de
+    // prepararse y se cierra con "Marcar listo". Las de empleado no pasan por ese
+    // flujo: antes se quedaban "preparing" para siempre (hubo 79 en prod, que el
+    // Pase descargaba completas en cada actualización).
+    const closesOnPay = !isTakeout || order.source === "employee";
+    if (closesOnPay) {
       updates.status = "completed";
     }
 
     console.log(`[pay-split] Updating order with:`, updates);
     await db.update(schema.orders).set(updates).where(eq(schema.orders.id, id));
     console.log(`[pay-split] Order updated`);
+    if (closesOnPay) await closeOutPendingItems(id);
 
     // Create cash register transactions per payment
     if (openRegister) {

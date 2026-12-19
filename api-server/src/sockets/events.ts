@@ -1,4 +1,6 @@
 import { Server as SocketServer } from "socket.io";
+import { and, desc, eq, ne, or } from "drizzle-orm";
+import { db, schema } from "../db";
 
 let io: SocketServer | null = null;
 
@@ -38,6 +40,55 @@ export function emitOnlineOrderResolved(orderId: string) {
   io?.to("room:pos").emit("online_order:resolved", { orderId });
 }
 
+// ── Presencia: quién está en qué mesa y quién está cobrando ──────────────
+// Cada POS avisa (`presence:set`) la mesa que tiene abierta y la cuenta que está
+// cobrando; el servidor reparte la lista completa (`presence:sync`, ≤ un renglón
+// por iPad) solo cuando algo cambia. En memoria: es estado de segundos/minutos.
+// Sirve para (1) "Lourdes está en esta mesa" en las tarjetas y (2) bloquear que
+// otro iPad mande platillos a una cuenta que se está cobrando (se cobraría sin
+// ellos). Se suelta al cambiar de mesa, al desconectarse o a los 10 min.
+type Presence = {
+  deviceId: string;
+  socketId: string;
+  by: string | null;
+  tableId: string | null;
+  payingOrderId: string | null;
+  at: number;
+};
+const presence = new Map<string, Presence>();
+const PRESENCE_TTL_MS = 10 * 60_000;
+
+function presencePayload() {
+  const now = Date.now();
+  return {
+    devices: [...presence.values()]
+      .filter((p) => now - p.at < PRESENCE_TTL_MS && (p.tableId || p.payingOrderId))
+      .map((p) => ({ deviceId: p.deviceId, by: p.by, tableId: p.tableId, payingOrderId: p.payingOrderId })),
+  };
+}
+
+function broadcastPresence() {
+  io?.to("room:pos").emit("presence:sync", presencePayload());
+}
+
+/** La cuenta ya se cobró/canceló: nadie la sigue "cobrando". */
+export function clearPayingLock(orderId: string) {
+  let changed = false;
+  for (const p of presence.values()) {
+    if (p.payingOrderId === orderId) { p.payingOrderId = null; changed = true; }
+  }
+  if (changed) broadcastPresence();
+}
+
+setInterval(() => {
+  const now = Date.now();
+  let changed = false;
+  for (const [id, p] of presence) {
+    if (now - p.at >= PRESENCE_TTL_MS) { presence.delete(id); changed = true; }
+  }
+  if (changed) broadcastPresence();
+}, 60_000).unref();
+
 export function initSocket(socketServer: SocketServer) {
   io = socketServer;
   
@@ -52,6 +103,7 @@ export function initSocket(socketServer: SocketServer) {
       // están apartados, o sonaría por uno que otro dispositivo está atendiendo.
       if (room === "room:pos") {
         for (const claim of onlineOrderClaims.values()) socket.emit("online_order:claimed", claimPayload(claim));
+        socket.emit("presence:sync", presencePayload());
       }
     });
 
@@ -78,6 +130,25 @@ export function initSocket(socketServer: SocketServer) {
       console.log(`🔒 Pedido en línea ${orderId} apartado por ${claim.by ?? deviceId}`);
     });
 
+    socket.on("presence:set", (payload: any) => {
+      const deviceId = typeof payload?.deviceId === "string" ? payload.deviceId : "";
+      if (!deviceId) return;
+      const str = (v: any) => (typeof v === "string" && v.trim() ? v.trim() : null);
+      const next: Presence = {
+        deviceId,
+        socketId: socket.id,
+        by: str(payload?.by),
+        tableId: str(payload?.tableId),
+        payingOrderId: str(payload?.payingOrderId),
+        at: Date.now(),
+      };
+      const prev = presence.get(deviceId);
+      presence.set(deviceId, next);
+      if (!prev || prev.tableId !== next.tableId || prev.payingOrderId !== next.payingOrderId || prev.by !== next.by) {
+        broadcastPresence();
+      }
+    });
+
     socket.on("online_order:release", (payload: any) => {
       const claim = onlineOrderClaims.get(typeof payload?.orderId === "string" ? payload.orderId : "");
       if (claim && claim.deviceId === payload?.deviceId) releaseOnlineOrderClaim(claim.orderId, "lo soltó");
@@ -95,6 +166,11 @@ export function initSocket(socketServer: SocketServer) {
       for (const claim of [...onlineOrderClaims.values()]) {
         if (claim.socketId === socket.id) releaseOnlineOrderClaim(claim.orderId, "se desconectó");
       }
+      let presenceChanged = false;
+      for (const [id, p] of presence) {
+        if (p.socketId === socket.id) { presence.delete(id); presenceChanged = true; }
+      }
+      if (presenceChanged) broadcastPresence();
     });
   });
 }
@@ -122,6 +198,7 @@ export function emitOnlineOrder(order: any) {
 
 export function emitOrderUpdated(order: any) {
   if (!io) return;
+  if (order?.id && order?.status === "cancelled") clearPayingLock(order.id);
   io.to("room:dispatch").emit("order:updated", order);
   io.to("room:pos").emit("order:updated", order);
   io.to("room:waitress").emit("order:updated", order);
@@ -130,7 +207,10 @@ export function emitOrderUpdated(order: any) {
 
 export function emitOrderPaid(order: any) {
   if (!io) return;
+  if (order?.id) clearPayingLock(order.id);
   io.to("room:pos").emit("order:paid", order);
+  // El Pase: una ronda pendiente que se va del board por esto dice "COBRADA".
+  io.to("room:dispatch").emit("order:paid", { id: order?.id, tableId: order?.tableId ?? null });
   // Tell customer display to return to idle
   io.to("room:customer_display").emit("customer_display:update", { mode: "idle" });
   console.log(`📡 Emitted order:paid + customer_display idle`);
@@ -142,12 +222,64 @@ export function emitOrderItemsReady(orderItems: any[]) {
   console.log(`📡 Emitted order:items_ready - ${orderItems.length} items`);
 }
 
+/**
+ * La mesa como la regresa `GET /tables/:id` (cuenta activa + unión). Se arma UNA
+ * vez aquí: antes cada iPad recibía la fila cruda y hacía ~3 GET (detalle de la
+ * mesa, listos y delivery) por evento — con 8 iPads en hora pico eso era el
+ * grueso de la carga a Neon. `enriched: true` le dice al cliente que puede
+ * aplicarlo directo.
+ */
+async function tableSnapshot(table: any) {
+  const [active, merges] = await Promise.all([
+    db.query.orders.findFirst({
+      where: and(
+        eq(schema.orders.tableId, table.id),
+        eq(schema.orders.paymentStatus, "pending"),
+        ne(schema.orders.status, "cancelled")
+      ),
+      orderBy: desc(schema.orders.createdAt),
+      with: { items: true },
+    }),
+    db.select().from(schema.tableMerges).where(
+      or(eq(schema.tableMerges.primaryTableId, table.id), eq(schema.tableMerges.mergedTableId, table.id))
+    ),
+  ]);
+  const merge = merges[0];
+  return {
+    ...table,
+    activeOrder: active
+      ? {
+          id: active.id,
+          orderNumber: active.orderNumber,
+          status: active.status,
+          total: active.total,
+          itemCount: active.items?.length || 0,
+          items: active.items,
+          createdAt: active.createdAt,
+          priority: active.priority,
+          onHold: active.onHold,
+        }
+      : null,
+    mergeGroupId: merge ? merge.primaryTableId : null,
+    isMergePrimary: merge ? merge.primaryTableId === table.id : null,
+    enriched: true,
+  };
+}
+
 export function emitTableUpdated(table: any) {
-  if (!io) return;
-  io.to("room:pos").emit("table:updated", table);
-  io.to("room:waitress").emit("table:updated", table);
-  io.to("room:tables").emit("table:updated", table);
-  console.log(`📡 Emitted table:updated - ${table.id}`);
+  if (!io || !table?.id) return;
+  void (async () => {
+    let payload = table;
+    try {
+      payload = await tableSnapshot(table);
+    } catch (e) {
+      console.error(`[table:updated] no se pudo armar la mesa ${table.id}, va cruda:`, e);
+    }
+    io?.to("room:pos").emit("table:updated", payload);
+    io?.to("room:waitress").emit("table:updated", payload);
+    io?.to("room:tables").emit("table:updated", payload);
+    console.log(`📡 Emitted table:updated - ${table.id}`);
+  })();
 }
 
 export function emitTableLayoutUpdated(tables: any[]) {

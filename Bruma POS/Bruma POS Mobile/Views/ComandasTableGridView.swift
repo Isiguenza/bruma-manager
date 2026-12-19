@@ -52,7 +52,7 @@ struct ComandasTableGridView: View {
                         }
 
                         ForEach(sortedTables) { table in
-                            ComandasTableCard(table: table) {
+                            ComandasTableCard(table: table, presence: vm.presenceBadge(for: table)) {
                                 Haptics.tap()
                                 vm.handleSelectTable(table)
                             }
@@ -201,6 +201,8 @@ private struct ComandasPressScaleStyle: ButtonStyle {
 
 private struct ComandasTableCard: View {
     let table: Table
+    /// Otro dispositivo en esta mesa / cobrándola.
+    var presence: TablePresenceBadge? = nil
     let action: () -> Void
 
     var body: some View {
@@ -267,6 +269,11 @@ private struct ComandasTableCard: View {
             }
             if table.activeOrder?.status == "ready" {
                 badge("Listo", color: .green, icon: "checkmark.circle.fill")
+            }
+            if let presence {
+                badge(presence.isPaying ? "Cobrando" : presence.label,
+                      color: presence.isPaying ? .purple : .blue,
+                      icon: presence.isPaying ? "creditcard.fill" : "person.fill")
             }
         }
         // Animación de verdad al aparecer/desaparecer — en POS estos badges

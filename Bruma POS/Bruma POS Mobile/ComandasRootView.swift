@@ -54,6 +54,7 @@ struct ComandasRootView: View {
                 sessionLock.lockNow()
             } else if phase == .active {
                 vm.invalidateFlowGraphCache()
+                Task { await vm.resyncAfterGap() }
             }
         }
         .onAppear {

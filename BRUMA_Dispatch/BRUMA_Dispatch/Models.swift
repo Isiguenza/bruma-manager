@@ -268,6 +268,9 @@ struct CompletedOrder: Identifiable, Equatable {
     let label: String       // "MESA 5" / "LLEVAR · Juan"
     let itemIds: [String]
     let completedAt: Date
+    /// Salió del board SIN que el Pase la entregara: "COBRADA" / "CANCELADA" /
+    /// "RETIRADA". Esas no se pueden deshacer (no hay nada que revertir aquí).
+    var closedReason: String? = nil
 }
 
 struct PassToast: Equatable {

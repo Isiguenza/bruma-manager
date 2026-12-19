@@ -29,6 +29,26 @@ function withMergeInfo(table: any, mergeMap: Map<string, MergeInfo>) {
   };
 }
 
+
+/**
+ * Mesa "ocupada" sin ninguna cuenta abierta = estado viejo. Pasa cuando un iPad
+ * con la mesa abierta se quedó con la cuenta ya cobrada/cancelada en otro y la
+ * volvió a marcar ocupada (antes se podían agregar platillos a una cuenta
+ * cobrada). El estado real lo dan las órdenes: se corrige aquí, al listar, y se
+ * avisa a todos. Nunca toca mesas unidas (la miembro no tiene orden propia).
+ */
+function healStaleOccupied(table: any, hasActiveOrder: boolean, mergeMap: Map<string, MergeInfo>) {
+  if (table.status !== "occupied" || hasActiveOrder || mergeMap.has(table.id)) return table;
+  const healed = { ...table, status: "available" };
+  db.update(schema.tables)
+    .set({ status: "available" })
+    .where(and(eq(schema.tables.id, table.id), eq(schema.tables.status, "occupied")))
+    .then(() => emitTableUpdated(healed))
+    .catch((e) => console.error("[tables] no se pudo liberar mesa sin cuenta:", e));
+  console.log(`🧹 Mesa ${table.number} estaba "occupied" sin cuenta abierta → available`);
+  return healed;
+}
+
 // GET /api/tables
 router.get("/tables", async (req, res) => {
   try {
@@ -65,8 +85,9 @@ router.get("/tables", async (req, res) => {
     const mergeMap = await buildMergeMap();
 
     // Merge
-    const enriched = tables.map((table) => {
-      const order = orderByTable.get(table.id);
+    const enriched = tables.map((rawTable) => {
+      const order = orderByTable.get(rawTable.id);
+      const table = healStaleOccupied(rawTable, !!order, mergeMap);
       return withMergeInfo(
         {
           ...table,
@@ -111,6 +132,7 @@ router.get("/tables/:id", async (req, res) => {
     // Enrich with activeOrder
     console.log(`📋 Fetching activeOrder for table ${table.id}`);
     let activeOrder = null;
+    let activeLookupOk = false;
     try {
       const activeOrders = await db.query.orders.findMany({
         where: and(
@@ -120,6 +142,7 @@ router.get("/tables/:id", async (req, res) => {
         ),
         limit: 1,
       });
+      activeLookupOk = true;
       console.log(`📋 Found ${activeOrders.length} active orders`);
       if (activeOrders[0]) {
         console.log(`📋 Order: id=${activeOrders[0].id}, status=${activeOrders[0].status}`);
@@ -132,7 +155,7 @@ router.get("/tables/:id", async (req, res) => {
     const mergeMap = await buildMergeMap();
     const enrichedTable = withMergeInfo(
       {
-        ...table,
+        ...(activeLookupOk ? healStaleOccupied(table, !!activeOrder, mergeMap) : table),
         activeOrder: activeOrder
           ? {
               id: activeOrder.id,

@@ -30,6 +30,25 @@ struct CartView: View {
                     .padding(12)
             }
 
+            // Otro iPad está cobrando esta cuenta: no se puede mandar ni cobrar
+            // aquí hasta que termine (ver `POSViewModel.currentOrderPayingBy`).
+            if let payer = vm.currentOrderPayingBy {
+                HStack(spacing: 8) {
+                    Image(systemName: "creditcard.fill")
+                    Text("\(payer) está cobrando esta cuenta")
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .font(.system(size: 13, weight: .bold))
+                .foregroundColor(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.purple.opacity(0.85))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .padding(.horizontal, 12)
+                .padding(.bottom, 6)
+            }
+
             // Tickets separados de esta mesa — cada uno se cobra por su cuenta.
             if let tickets = vm.tableTickets, !tickets.isEmpty {
                 splitTicketsBar(tickets)

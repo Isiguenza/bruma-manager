@@ -405,6 +405,7 @@ class CashRegisterViewModel: ObservableObject {
     }
     
     func deleteOrder(orderId: String, reason: String) async -> Bool {
+        APIService.shared.markOrderClosedHere(orderId)
         do {
             let url = URL(string: "\(APIService.shared.baseURL)/api/orders/\(orderId)")!
             var request = URLRequest(url: url)

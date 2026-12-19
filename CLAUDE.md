@@ -434,6 +434,51 @@ Keyboard): toma el foco al aparecer (`focusable(interactions: .edit)` +
 `onKeyPress`); los dígitos teclean, Borrar es retroceso y Esc limpia. Una
 pantalla de PIN nueva que use este componente lo hereda sin hacer nada.
 
+**`cashRegisterOpen` nunca baja a `false` por falla de red** (`refreshCashRegisterSilently`
+regresa `nil` y no toca nada). Antes `try? … ?? false` lo dejaba "cerrada" con cualquier
+timeout y solo el socket `cash_register:opened` la reabría: "Caja cerrada" hasta reiniciar
+la app. Ahora `handleSendToKitchen` pregunta al servidor antes de negar (sin red manda igual;
+el 409 del servidor manda), y `resyncAfterGap()` (reconexión de socket, app al frente, poll
+de 60 s) re-sincroniza caja y mesa abierta.
+
+**Cuenta cerrada en otro iPad:** `POST /orders/:id/items` y `/send-to-kitchen` responden 409
+`ORDER_CLOSED` si la orden está cobrada/cancelada (`APIError.orderClosed`); antes un iPad con
+la mesa abierta metía platillos a una cuenta cobrada (a cocina, sin cobrar). Si la mesa
+abierta se queda sin cuenta activa y no la cerró este iPad (`APIService.markOrderClosedHere`
+en pagar/cancelar/dividir), `handleOrderClosedElsewhere` conserva lo no enviado como cuenta
+nueva o regresa a Mesas. `GET /tables` y `/tables/:id` corrigen una mesa `occupied` sin
+cuenta activa (`healStaleOccupied`, salvo mesas unidas): la ocupación sale de
+`tables.status`, no de las órdenes.
+
+**Presencia entre iPads (`presence:set` → `presence:sync`, `sockets/events.ts`):** cada POS
+manda la mesa abierta y la cuenta que cobra (`publishPresence`, solo cuando cambia); el
+servidor reparte la lista completa a `room:pos`, en memoria, y la suelta al desconectarse o a
+los 10 min. Tarjetas/mapa/iPhone muestran "Ana" o "Cobrando · Ana"
+(`POSViewModel.presenceBadge`, se pasa como valor: los chips no observan el vm). **Bloqueo de
+cobro:** si otro iPad cobra la cuenta abierta (`currentOrderPayingBy`), no se puede mandar a
+cocina ni cobrar (lo mandado no entraría en ese cobro). `emitOrderPaid` / cancelada sueltan
+el bloqueo.
+**`table:updated` va armado** (`tableSnapshot`: cuenta activa + unión, `enriched: true`) y el
+iPad lo aplica sin pedir nada (`applyTableSnapshot`); antes cada iPad hacía ~3 GET por evento.
+`order:paid` trae `tableId` y solo refresca la cuenta abierta o delivery si le toca.
+**Primera ronda vista en otro iPad:** `POST /orders` NO emite `order:updated` (solo
+`table:updated`); si el snapshot trae una cuenta distinta a la abierta en este iPad,
+`applyTableSnapshot` la carga. Y `performSendToKitchen`, en la primera ronda de una mesa,
+consulta si ya hay cuenta abierta y se suma a ella: antes se creaban DOS cuentas en la mesa.
+**Cobrar cierra:** mesa o cuenta de empleado → `status = completed` y sus platillos pendientes
+quedan `delivered_to_table` (sin `delivered_at`: métricas y estimado solo cuentan lo que el
+Pase marcó). Para llevar NO (se cobra antes de prepararse). Las de empleado se quedaban
+"preparing" para siempre: había 79 en prod (limpiadas el 19 dic 2026).
+**Pase:** una ronda con pendientes que se va del board sin que el Pase la entregue sale en la
+franja como "COBRADA" / "CANCELADA" (`order:paid` llega también a `room:dispatch`) o
+"RETIRADA", sin Deshacer.
+
+**Borradores (`CartDraftStore`) también en mesas con cuenta abierta:** se guarda solo lo NO
+enviado (`pendingDraftItems`) y `handleSelectTable` lo re-agrega tras cargar la cuenta (lo lee
+ANTES del `cart = []`, que con la mesa ya seleccionada lo borraría). Bloquear la sesión ya no
+borra los borradores (antes `purgeDraftsOnLock` los tiraba todos, y la app se bloquea al irse
+al fondo: cerrar/abrir la app perdía justo lo que se quería recuperar); caducan a las 8 h.
+
 **Gate de caja movido de login a "enviar a cocina":** `handleOpenComanda()`
 ya NO bloquea el login si la caja está cerrada (solo informa via banner) —
 antes cortaba el flujo antes de llegar al PIN. El bloqueo real está en

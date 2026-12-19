@@ -14,6 +14,8 @@ class SocketService: ObservableObject {
     var onConnect: (() -> Void)?
     var onNewOrder: (() -> Void)?
     var onOrderUpdated: ((String) -> Void)?
+    /// Orden cerrada fuera del Pase: (orderId, "COBRADA" | "CANCELADA").
+    var onOrderClosed: ((String, String) -> Void)?
     var onOrderRush: ((String) -> Void)?
     var onOrderHold: ((String) -> Void)?
     /// Cambiaron los tiempos de alerta del Pase (Ajustes de otro iPad).
@@ -82,6 +84,16 @@ class SocketService: ObservableObject {
                 return
             }
             print("📦 Order updated: \(orderId)")
+            if dict["status"] as? String == "cancelled" {
+                self?.onOrderClosed?(orderId, "CANCELADA")
+            }
+            self?.onOrderUpdated?(orderId)
+        }
+
+        socket?.on("order:paid") { [weak self] data, _ in
+            guard let dict = data.first as? [String: Any],
+                  let orderId = dict["id"] as? String else { return }
+            self?.onOrderClosed?(orderId, "COBRADA")
             self?.onOrderUpdated?(orderId)
         }
         

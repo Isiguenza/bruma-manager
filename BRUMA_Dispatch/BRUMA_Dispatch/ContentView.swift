@@ -317,14 +317,25 @@ struct ContentView: View {
     }
 
     private func completedChip(_ completed: CompletedOrder) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "checkmark")
+        let closed = completed.closedReason
+        return HStack(spacing: 10) {
+            Image(systemName: closed == nil ? "checkmark" : "xmark.circle.fill")
                 .font(.system(size: 14, weight: .black))
-                .foregroundColor(PassTheme.done)
+                .foregroundColor(closed == nil ? PassTheme.done : PassTheme.late)
             Text(completed.label)
                 .font(.system(size: 14, weight: .heavy))
                 .kerning(0.5)
                 .lineLimit(1)
+            if let closed {
+                // Cobrada/cancelada en caja: no hay nada que deshacer aquí.
+                Text(closed)
+                    .font(.system(size: 12, weight: .black))
+                    .kerning(1)
+                    .foregroundColor(PassTheme.late)
+                    .padding(.horizontal, 8)
+                    .frame(height: 28)
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(PassTheme.late, lineWidth: 1.5))
+            } else {
             Button { viewModel.undoCompleted(completed) } label: {
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     let left = max(0, Int(OrdersViewModel.completedTTL - context.date.timeIntervalSince(completed.completedAt)))
@@ -340,6 +351,7 @@ struct ContentView: View {
                 }
             }
             .buttonStyle(.plain)
+            }
             Button { viewModel.dismissCompleted(completed) } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 13, weight: .bold))
@@ -353,9 +365,9 @@ struct ContentView: View {
         .padding(.leading, 12)
         .padding(.trailing, 4)
         .frame(height: 44)
-        .background(Color(hex: 0x14201A))
+        .background(closed == nil ? Color(hex: 0x14201A) : Color(hex: 0x241612))
         .clipShape(RoundedRectangle(cornerRadius: 6))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color(hex: 0x2F5A3F), lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(closed == nil ? Color(hex: 0x2F5A3F) : Color(hex: 0x5A2F25), lineWidth: 1))
         .transition(.opacity.combined(with: .move(edge: .leading)))
     }
 }

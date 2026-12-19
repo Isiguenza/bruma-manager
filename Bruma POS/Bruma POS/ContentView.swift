@@ -52,7 +52,10 @@ struct ContentView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 vm.invalidateFlowGraphCache()
-                Task { await vm.reconcilePendingOnlineOrders() }
+                Task {
+                    await vm.reconcilePendingOnlineOrders()
+                    await vm.resyncAfterGap()
+                }
             } else if phase == .background {
                 // Se fue al Home del iPad — al volver a abrir la app debe
                 // pedir el PIN de nuevo, sin esperar los 3 min de inactividad.

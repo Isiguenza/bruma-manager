@@ -8,6 +8,8 @@ enum APIError: LocalizedError, Equatable {
     case badRequest(String)
     case offlineQueued
     case offline(String)
+    /// 409 `ORDER_CLOSED`: la cuenta ya se cobró/canceló en otro dispositivo.
+    case orderClosed
     
     var errorDescription: String? {
         switch self {
@@ -16,6 +18,7 @@ enum APIError: LocalizedError, Equatable {
         case .decodingError: return "Error procesando respuesta"
         case .notFound: return "No encontrado"
         case .badRequest(let msg): return msg
+        case .orderClosed: return "Esta cuenta ya se cerró en otro dispositivo."
         case .offlineQueued: return "Guardado offline — se sincronizará automáticamente"
         case .offline(let msg): return msg
         }
@@ -56,6 +59,10 @@ class APIService {
         if http.statusCode == 401 { throw APIError.unauthorized }
         if http.statusCode == 404 { throw APIError.notFound }
         guard (200...299).contains(http.statusCode) else {
+            if let errJson = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               http.statusCode == 409, errJson["code"] as? String == "ORDER_CLOSED" {
+                throw APIError.orderClosed
+            }
             if let errJson = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let errMsg = errJson["error"] as? String {
                 throw APIError.badRequest(errMsg)
@@ -122,6 +129,27 @@ class APIService {
     
     // MARK: - Cash Register
     
+    // MARK: - Cuentas cerradas por ESTE dispositivo
+
+    /// Órdenes que este iPad acaba de cobrar o cancelar. El `order:paid` /
+    /// `order:updated` de esa misma acción también nos llega por socket; con esto
+    /// se distingue "la cerré yo" de "la cerró otro iPad mientras yo la tenía
+    /// abierta" (en ese caso se saca al mesero de la cuenta muerta).
+    private let closedHereLock = NSLock()
+    private var closedHere: [String: Date] = [:]
+
+    func markOrderClosedHere(_ orderId: String) {
+        closedHereLock.lock(); defer { closedHereLock.unlock() }
+        let cutoff = Date().addingTimeInterval(-600)
+        closedHere = closedHere.filter { $0.value > cutoff }
+        closedHere[orderId] = Date()
+    }
+
+    func wasOrderClosedHere(_ orderId: String) -> Bool {
+        closedHereLock.lock(); defer { closedHereLock.unlock() }
+        return closedHere[orderId].map { Date().timeIntervalSince($0) < 600 } ?? false
+    }
+
     func checkCashRegister() async throws -> Bool {
         let url = URL(string: "\(baseURL)/api/cash-register/current")!
         let (data, http) = try await requestRaw(url)
@@ -227,6 +255,7 @@ class APIService {
     // MARK: - Orders
     
     func deleteOrder(orderId: String) async throws {
+        markOrderClosedHere(orderId)
         let url = URL(string: "\(baseURL)/api/orders/\(orderId)")!
         var request = URLRequest(url: url)
         request.httpMethod = "DELETE"
@@ -541,6 +570,7 @@ class APIService {
     }
     
     func payOrder(orderId: String, body: [String: Any]) async throws {
+        markOrderClosedHere(orderId)
         guard isConnected else {
             throw APIError.offline("No se puede pagar en modo offline")
         }
@@ -890,6 +920,7 @@ class APIService {
     // MARK: - Split Payments
     
     func payOrderSplit(orderId: String, payments: [[String: Any]], employeeId: String? = nil, discount: Double? = nil, discountName: String? = nil, discountId: String? = nil, subtotal: Double? = nil) async throws {
+        markOrderClosedHere(orderId)
         let url = URL(string: "\(baseURL)/api/orders/\(orderId)/pay-split")!
         var body: [String: Any] = ["payments": payments]
         if let empId = employeeId, !empId.isEmpty {
@@ -918,6 +949,7 @@ class APIService {
     /// `groups`: un array por ticket, cada uno con los `orderItemId` (y
     /// cuántas unidades de esa línea) que le tocan.
     func createSplitTickets(orderId: String, groups: [[(orderItemId: String, quantity: Int)]]) async throws {
+        markOrderClosedHere(orderId) // el servidor puede cancelar la original
         let url = URL(string: "\(baseURL)/api/orders/\(orderId)/split-into-tickets")!
         let groupsPayload: [[[String: Any]]] = groups.map { group in
             group.map { ["orderItemId": $0.orderItemId, "quantity": $0.quantity] }
