@@ -465,10 +465,17 @@ el bloqueo.
 **Lo capturado sin mandar se ve en vivo en los otros iPads de la MISMA mesa** (`cart:draft`):
 cada iPad manda sus renglones no enviados (debounce 350 ms, solo si cambiaron) y el servidor
 los reenvía SOLO a los sockets cuya presencia está en esa mesa (no a todos: es lo que más
-pesa). Se muestran aparte y de solo lectura (`RemoteDraftsView`, `Styles/`, en
-`membershipExceptions`): editarlos o mandarlos desde otro iPad los duplicaría. Al mandarse
+pesa). Se muestran arriba con la MISMA tarjeta del carrito en modo solo lectura (gris, borde
+punteado, sin toques): `RemoteDraftsSection` (`Styles/`, en `membershipExceptions`) pone el
+encabezado animado y cada target pinta su renglón — iPad `CartItemRow(remoteChildren:)`
+(los incluidos del paquete van por ese parámetro porque no están en `vm.cart`), iPhone
+`ComandasCartItemRow(isRemote:)`. Editarlos o mandarlos desde otro iPad los duplicaría. Al mandarse
 desaparecen de ahí y entran como platillos enviados por `order:updated`. La presencia lleva
 latido cada 60 s (`resyncAfterGap`); sin él caducaba a los 10 min con el mesero en la mesa.
+**"Liberar mesa" avisa aparte** (`table:release` → `table:released`): una mesa con platillos
+capturados y SIN mandar no tiene cuenta en el servidor, así que la cancelación no le avisaba
+a nadie. Quien la tenga abierta sale (`handleTableReleasedElsewhere`) y lo suyo sin mandar
+queda como borrador.
 Entrar a una mesa libre que otro iPad ya abrió (presencia + `guestCount`) no vuelve a
 preguntar personas.
 **`table:updated` va armado** (`tableSnapshot`: cuenta activa + unión, `enriched: true`) y el

@@ -865,15 +865,25 @@ class POSViewModel: ObservableObject {
               currentScreen == .pos,
               let deviceId = dict["deviceId"] as? String, deviceId != SocketService.deviceId else { return }
         var items: [CartItem] = []
-        if let raw = dict["items"], let data = try? JSONSerialization.data(withJSONObject: raw) {
+        var signature = 0
+        if let raw = dict["items"], let data = try? JSONSerialization.data(withJSONObject: raw, options: .sortedKeys) {
             items = (try? JSONDecoder().decode([CartItem].self, from: data)) ?? []
+            signature = data.hashValue
         }
         let by = (dict["by"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        var next = remoteDrafts.filter { $0.deviceId != deviceId }
-        if !items.isEmpty {
-            next.append(RemoteCartDraft(deviceId: deviceId, by: by, items: items))
+        var next = remoteDrafts
+        if items.isEmpty {
+            next.removeAll { $0.deviceId == deviceId }
+        } else {
+            let draft = RemoteCartDraft(deviceId: deviceId, by: by, items: items, signature: signature)
+            // En su mismo lugar: si se reacomodaran, la animación brincaría.
+            if let i = next.firstIndex(where: { $0.deviceId == deviceId }) {
+                next[i] = draft
+            } else {
+                next.append(draft)
+            }
         }
-        remoteDrafts = next
+        if next != remoteDrafts { remoteDrafts = next }
     }
 
     /// Quién (otro iPad) está cobrando la cuenta abierta en este, si alguien.
@@ -948,6 +958,9 @@ class POSViewModel: ObservableObject {
         }
         socketService.onCartDraft = { [weak self] dict in
             Task { @MainActor in self?.applyRemoteDraft(dict) }
+        }
+        socketService.onTableReleased = { [weak self] tableId, by in
+            Task { @MainActor in self?.handleTableReleasedElsewhere(tableId: tableId, by: by) }
         }
 
         socketService.onTableUpdated = { [weak self] dict in
@@ -1609,6 +1622,30 @@ class POSViewModel: ObservableObject {
         }
     }
 
+    /// Otro iPad tocó "Liberar mesa" en la mesa que este tiene abierta. Hace falta
+    /// además del aviso de cuenta cancelada: una mesa con platillos capturados y
+    /// sin mandar no tiene cuenta en el servidor, así que nada más avisaba.
+    /// Lo que ESTE iPad tenía sin mandar no se tira: queda como borrador de la mesa.
+    @MainActor
+    func handleTableReleasedElsewhere(tableId: String, by: String?) {
+        remoteDrafts = []
+        Task { await refreshTables() }
+        guard currentScreen == .pos, selectedTable?.id == tableId else { return }
+        let who = by.flatMap { $0.split(separator: " ").first.map(String.init) } ?? "Otro iPad"
+        let tableLabel = selectedTable.map { "Mesa \($0.number)" } ?? "la mesa"
+        let unsent = cart.filter { !$0.sentToKitchen && $0.itemId == nil }
+        resetPaymentState()
+        currentOrderId = nil
+        currentOrderNumber = nil
+        parkedPayments[tableId] = nil
+        cart = unsent // currentOrderId = nil → si queda algo, se guarda como borrador
+        showToast(unsent.isEmpty
+                  ? "\(who) liberó \(tableLabel)"
+                  : "\(who) liberó \(tableLabel). Lo que tenías sin mandar quedó como borrador.",
+                  isError: true)
+        handleBackToTables()
+    }
+
     /// La cuenta abierta en este iPad se cobró o canceló en otro. Antes el carrito
     /// se quedaba con la cuenta muerta: si el mesero seguía comandando, los
     /// platillos caían en una cuenta cobrada (salían a cocina y nunca se
@@ -1744,7 +1781,11 @@ class POSViewModel: ObservableObject {
             ?? cart.count
         let before = cart[..<insertAt].filter { $0.orderId != order.id }
         let after = cart[insertAt...].filter { $0.orderId != order.id }
-        cart = Array(before) + items + Array(after)
+        // Llega de otro iPad (lo que mandó a cocina): entra animado, igual que
+        // su borrador sale animado de "está capturando".
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+            cart = Array(before) + items + Array(after)
+        }
         applyPromotions()
     }
 
@@ -5342,6 +5383,10 @@ class POSViewModel: ObservableObject {
                 
                 let orderType = selectedTable != nil ? "Mesa \(selectedTable!.number)" : "Orden"
                 showToast("\(orderType) liberada")
+                // Los demás iPads que tengan esta mesa abierta salen de ella.
+                if let table = selectedTable {
+                    socketService.emitTableRelease(tableId: table.id, by: employeeName)
+                }
 
                 // Limpia cualquier cobro parqueado de esta mesa (ya se liberó).
                 clearParkedPayment(tableId: selectedTable?.id)
@@ -6514,10 +6559,12 @@ struct RemoteCartDraft: Equatable {
     let deviceId: String
     let by: String?
     let items: [CartItem]
+    /// Hash del JSON recibido: cualquier cambio (cantidad, nota, modificador)
+    /// cuenta como cambio y anima; uno idéntico no redibuja nada.
+    let signature: Int
 
     static func == (a: RemoteCartDraft, b: RemoteCartDraft) -> Bool {
-        a.deviceId == b.deviceId && a.items.map(\.id) == b.items.map(\.id)
-            && a.items.map(\.quantity) == b.items.map(\.quantity)
+        a.deviceId == b.deviceId && a.signature == b.signature
     }
 
     var displayName: String {

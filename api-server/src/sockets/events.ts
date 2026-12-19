@@ -184,6 +184,18 @@ export function initSocket(socketServer: SocketServer) {
       }
     });
 
+    // "Liberar mesa" en un iPad: los demás que la tengan abierta salen. Hace
+    // falta aparte porque una mesa con platillos capturados y SIN mandar no
+    // tiene cuenta en el servidor: no hay cancelación que les avise.
+    socket.on("table:release", (payload: any) => {
+      const tableId = typeof payload?.tableId === "string" ? payload.tableId : "";
+      const deviceId = typeof payload?.deviceId === "string" ? payload.deviceId : "";
+      if (!tableId) return;
+      const by = typeof payload?.by === "string" && payload.by.trim() ? payload.by.trim() : null;
+      socket.to("room:pos").emit("table:released", { tableId, deviceId, by });
+      console.log(`🧹 Mesa ${tableId} liberada por ${by ?? deviceId}`);
+    });
+
     socket.on("cart:draft", (payload: any) => {
       const deviceId = typeof payload?.deviceId === "string" ? payload.deviceId : "";
       const tableId = typeof payload?.tableId === "string" ? payload.tableId : "";

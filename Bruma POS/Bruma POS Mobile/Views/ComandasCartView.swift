@@ -40,7 +40,9 @@ struct ComandasCartView: View {
             if vm.cart.isEmpty && !vm.remoteDrafts.isEmpty {
                 // Aquí no hay nada, pero otro dispositivo está capturando esta mesa.
                 ScrollView(showsIndicators: false) {
-                    RemoteDraftsView(drafts: vm.remoteDrafts)
+                    RemoteDraftsSection(drafts: vm.remoteDrafts, topLevelOnly: false) { item, _ in
+                        ComandasCartItemRow(item: item, index: -1, vm: vm, showCourseBadge: false, isRemote: true)
+                    }
                         .padding(16)
                 }
             } else if vm.cart.isEmpty {
@@ -101,7 +103,9 @@ struct ComandasCartView: View {
     private var itemsList: some View {
         ScrollView(showsIndicators: false) {
             LazyVStack(spacing: 8) {
-                RemoteDraftsView(drafts: vm.remoteDrafts)
+                RemoteDraftsSection(drafts: vm.remoteDrafts, topLevelOnly: false) { item, _ in
+                    ComandasCartItemRow(item: item, index: -1, vm: vm, showCourseBadge: false, isRemote: true)
+                }
                     .padding(.horizontal, 16)
                     .padding(.top, vm.remoteDrafts.isEmpty ? 0 : 12)
                 ForEach(seatsInCart, id: \.self) { seat in
@@ -242,6 +246,9 @@ private struct ComandasCartItemRow: View {
     /// pedido explícito, para no ensuciar la fila cuando todo va al mismo
     /// tiempo (el caso más común).
     let showCourseBadge: Bool
+    /// Lo está capturando OTRO dispositivo (ver `RemoteDraftsSection`): mismo
+    /// diseño, en gris, sin controles ni menú.
+    var isRemote = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -304,6 +311,8 @@ private struct ComandasCartItemRow: View {
 
             if item.sentToKitchen {
                 sentStatusRow
+            } else if isRemote {
+                remoteStatusRow
             } else {
                 pendingControlsRow
             }
@@ -400,6 +409,30 @@ private struct ComandasCartItemRow: View {
                     Label("Eliminar", systemImage: "trash")
                 }
             }
+        }
+        // Otro dispositivo lo está capturando: igual, pero apagado y sin toques.
+        .saturation(isRemote ? 0 : 1)
+        .opacity(isRemote ? 0.55 : 1)
+        .overlay {
+            if isRemote {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.28), style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+                    .allowsHitTesting(false)
+            }
+        }
+        .allowsHitTesting(!isRemote)
+    }
+
+    private var remoteStatusRow: some View {
+        HStack(spacing: 8) {
+            Label("Sin enviar · no se edita aquí", systemImage: "lock.fill")
+                .font(.caption2.weight(.semibold))
+                .foregroundColor(.gray)
+            Spacer()
+            Text(vm.formatCurrency(item.isGuest ? 0 : itemTotal))
+                .font(.subheadline.weight(.semibold))
+                .foregroundColor(item.isGuest ? .gray : .white)
+                .contentTransition(.numericText())
         }
     }
 

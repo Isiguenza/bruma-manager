@@ -29,21 +29,27 @@ struct CartItemRow: View {
 /// Plegado del paquete. Vive en CartView (no en @State de este renglón)
     /// porque el LazyVStack recicla renglones al hacer scroll y lo olvidaría.
     var isCollapsed: Binding<Bool> = .constant(false)
+    /// Renglón que está capturando OTRO iPad (llega por socket, ver
+    /// `POSViewModel.remoteDrafts`): mismo diseño, en gris, sin controles.
+    /// No es nil = modo remoto, y trae los incluidos del paquete (no están en `vm.cart`).
+    var remoteChildren: [CartItem]? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var isRemote: Bool { remoteChildren != nil }
     private var isPackageChild: Bool { item.parentLocalId != nil }
     private var packageParentName: String? { vm.packageParentName(for: item) }
     /// Los incluidos de este platillo, en el orden del carrito.
     private var packageChildren: [CartItem] {
-        isPackageChild ? [] : vm.cart.filter { $0.parentLocalId == item.id }
+        if isPackageChild { return [] }
+        return remoteChildren ?? vm.cart.filter { $0.parentLocalId == item.id }
     }
     private var isPackage: Bool { !isPackageChild && (item.packageLabel != nil || !packageChildren.isEmpty) }
 
     /// Modo admin del carrito (Views/CartAdminMode.swift): el renglón se elige
     /// con un toque y sus controles normales (+/−, menú contextual) se apagan.
-    private var adminAction: CartAdminAction? { vm.cartAdminAction }
-    private var isAdminSelected: Bool { vm.isCartAdminSelected(item) }
+    private var adminAction: CartAdminAction? { isRemote ? nil : vm.cartAdminAction }
+    private var isAdminSelected: Bool { !isRemote && vm.isCartAdminSelected(item) }
     /// En "Canjear premio", los platillos que no se pueden canjear se atenúan.
     private var isRewardIneligible: Bool {
         adminAction == .reward && !isPackageChild && (item.isGuest || !vm.isLoyaltyEligible(item))
@@ -193,6 +199,19 @@ struct CartItemRow: View {
                 }
             }
         }
+        // Otro iPad lo está capturando: se ve igual, pero apagado y sin toques
+        // (ni +/−, ni menú, ni plegar): editarlo aquí lo mandaría dos veces.
+        .saturation(isRemote ? 0 : 1)
+        .opacity(isRemote ? 0.55 : 1)
+        .overlay {
+            if isRemote {
+                RoundedRectangle(cornerRadius: isPackage ? 13 : 10, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.28), style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+                    .allowsHitTesting(false)
+            }
+        }
+        .allowsHitTesting(!isRemote)
+        .accessibilityHint(isRemote ? "Lo está capturando otro iPad; todavía no se envía" : "")
     }
     
     // MARK: - Pieces
@@ -210,6 +229,7 @@ struct CartItemRow: View {
                 Text("\(item.quantity)×")
                     .font(.subheadline.weight(.semibold))
                     .foregroundColor(.gray)
+                    .contentTransition(.numericText())
             }
             
             VStack(alignment: .leading, spacing: 4) {
@@ -337,9 +357,13 @@ struct CartItemRow: View {
     private var footerRow: some View {
         // Status + price for sent items (and every item while in admin mode,
         // where the +/− steppers would compete with the selection tap)
-        if (item.sentToKitchen || adminAction != nil) && !isPackageChild {
+        if (item.sentToKitchen || adminAction != nil || isRemote) && !isPackageChild {
             HStack(spacing: 8) {
-                if !item.sentToKitchen {
+                if isRemote {
+                    Label("Sin enviar · no se puede editar aquí", systemImage: "lock.fill")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(.gray)
+                } else if !item.sentToKitchen {
                     Label("Sin enviar", systemImage: "circle.dashed")
                         .font(.caption2.weight(.semibold))
                         .foregroundColor(.gray)
@@ -368,6 +392,7 @@ struct CartItemRow: View {
                     Text(vm.formatCurrency(itemTotal))
                         .font(.subheadline.weight(.semibold))
                         .foregroundColor(priceColor)
+                        .contentTransition(.numericText())
                 }
             }
         }
@@ -381,7 +406,7 @@ struct CartItemRow: View {
         }
 
         // Quantity controls + price for unsent items
-        if !item.sentToKitchen && !isPackageChild && adminAction == nil {
+        if !item.sentToKitchen && !isPackageChild && adminAction == nil && !isRemote {
             HStack(spacing: 8) {
                 Button {
                     vm.updateCartQuantity(at: index, delta: -1)

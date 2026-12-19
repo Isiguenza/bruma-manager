@@ -21,6 +21,8 @@ class SocketService: ObservableObject {
     var onPresenceSync: (([[String: Any]]) -> Void)?
     /// Lo que otro iPad captura (sin mandar) en la mesa que este tiene abierta.
     var onCartDraft: (([String: Any]) -> Void)?
+    /// Otro iPad liberó una mesa: (tableId, quién).
+    var onTableReleased: ((String, String?) -> Void)?
     var onTableLayoutUpdated: (([[String: Any]]) -> Void)?
     var onTableMerged: (([String: Any]) -> Void)?
     var onTableUnmerged: (([String: Any]) -> Void)?
@@ -178,6 +180,14 @@ class SocketService: ObservableObject {
             self?.onTableUpdated?(dict)
         }
 
+        socket?.on("table:released") { [weak self] data, _ in
+            guard let dict = data.first as? [String: Any],
+                  let tableId = dict["tableId"] as? String,
+                  dict["deviceId"] as? String != Self.deviceId else { return }
+            let by = (dict["by"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            self?.onTableReleased?(tableId, by)
+        }
+
         socket?.on("cart:draft") { [weak self] data, _ in
             if let dict = data.first as? [String: Any] { self?.onCartDraft?(dict) }
         }
@@ -296,6 +306,10 @@ class SocketService: ObservableObject {
               let json = try? JSONSerialization.jsonObject(with: data) else { return }
         lastDraft = (tableId, data)
         socket?.emit("cart:draft", ["deviceId": Self.deviceId, "tableId": tableId, "by": by ?? "", "items": json])
+    }
+
+    func emitTableRelease(tableId: String, by: String?) {
+        socket?.emit("table:release", ["tableId": tableId, "deviceId": Self.deviceId, "by": by ?? ""])
     }
 
     func emitOnlineOrderRelease(orderId: String) {

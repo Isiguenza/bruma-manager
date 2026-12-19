@@ -1,63 +1,64 @@
 import SwiftUI
 
 /// Lo que OTROS iPads están capturando en esta misma mesa y todavía no mandan a
-/// cocina (llega por socket `cart:draft`, ver `POSViewModel.remoteDrafts`). Solo
-/// se ve: editarlo o mandarlo desde aquí lo duplicaría. Al mandarse, sale de
-/// aquí y entra al carrito normal como platillo enviado. Compartido iPad/iPhone.
-struct RemoteDraftsView: View {
+/// cocina (socket `cart:draft`, ver `POSViewModel.remoteDrafts`). Cada target
+/// pinta los renglones con SU tarjeta de carrito en modo solo lectura (iPad:
+/// `CartItemRow(remoteChildren:)`, iPhone: `ComandasCartItemRow(isRemote:)`), así
+/// se ven igual que al agregarlos — paquetes incluidos — pero en gris y sin
+/// controles: editarlos aquí los mandaría dos veces. Al mandarse salen de aquí
+/// y entran al carrito normal como enviados. Compartido iPad/iPhone.
+struct RemoteDraftsSection<Row: View>: View {
     let drafts: [RemoteCartDraft]
+    /// iPad: solo los de primer nivel (los incluidos van dentro de la tarjeta
+    /// del paquete). iPhone: todos, como su carrito (incluidos con sangría).
+    var topLevelOnly = true
+    @ViewBuilder let row: (CartItem, RemoteCartDraft) -> Row
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        if !drafts.isEmpty {
-            VStack(alignment: .leading, spacing: 10) {
-                ForEach(drafts, id: \.deviceId) { draft in
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "pencil.line")
-                            Text("\(draft.displayName) está capturando · sin mandar")
-                                .lineLimit(1)
-                            Spacer(minLength: 0)
-                        }
-                        .font(.caption.weight(.bold))
-                        .foregroundColor(.blue)
-
-                        ForEach(draft.items, id: \.id) { item in
-                            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                Text("\(item.quantity)×")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundColor(.gray)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.productName)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundColor(.white.opacity(0.85))
-                                    let details = [item.modifierSummary, item.notes]
-                                        .filter { !$0.isEmpty }
-                                        .joined(separator: " · ")
-                                    if !details.isEmpty {
-                                        Text(details)
-                                            .font(.caption)
-                                            .foregroundColor(.gray)
-                                            .lineLimit(2)
-                                    }
-                                }
-                                Spacer(minLength: 0)
-                                Text(item.seat == "C" ? "Centro" : item.seat)
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundColor(.gray)
-                            }
-                        }
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(drafts, id: \.deviceId) { draft in
+                VStack(alignment: .leading, spacing: 8) {
+                    header(draft)
+                    ForEach(items(of: draft), id: \.id) { item in
+                        row(item, draft)
+                            .transition(reduceMotion ? .opacity : .asymmetric(
+                                insertion: .scale(scale: 0.94, anchor: .top).combined(with: .opacity),
+                                removal: .scale(scale: 0.97).combined(with: .opacity)
+                            ))
                     }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.blue.opacity(0.08))
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10)
-                            .strokeBorder(Color.blue.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                    )
                 }
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
-            .transition(.opacity)
         }
+        .animation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.42, dampingFraction: 0.86), value: drafts)
+    }
+
+    private func items(of draft: RemoteCartDraft) -> [CartItem] {
+        topLevelOnly ? draft.items.filter { $0.parentLocalId == nil } : draft.items
+    }
+
+    private func header(_ draft: RemoteCartDraft) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "person.fill")
+                .font(.system(size: 10, weight: .bold))
+            Text("\(draft.displayName) está capturando")
+                .lineLimit(1)
+            // "Escribiendo…": se mueve mientras el otro iPad tenga algo sin mandar.
+            Image(systemName: "ellipsis")
+                .font(.system(size: 12, weight: .heavy))
+                .symbolEffect(.variableColor.iterative.dimInactiveLayers, options: .repeating, isActive: !reduceMotion)
+            Spacer(minLength: 8)
+            Text("SIN ENVIAR")
+                .font(.system(size: 9, weight: .heavy))
+                .kerning(0.8)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(Color.white.opacity(0.08)))
+        }
+        .font(.caption.weight(.semibold))
+        .foregroundColor(Color(white: 0.6))
+        .padding(.horizontal, 4)
     }
 }
