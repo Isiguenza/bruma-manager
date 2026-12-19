@@ -824,15 +824,56 @@ class POSViewModel: ObservableObject {
             .debounce(for: .milliseconds(250), scheduler: RunLoop.main)
             .sink { [weak self] _ in self?.publishPresence() }
             .store(in: &cancellables)
+
+        // Lo capturado sin mandar se comparte en vivo con los iPads que tienen
+        // la MISMA mesa abierta (el servidor solo se lo reenvía a ellos).
+        Publishers.CombineLatest3($cart, $selectedTable.map { $0?.id }, $currentScreen)
+            .debounce(for: .milliseconds(350), scheduler: RunLoop.main)
+            .sink { [weak self] _ in self?.publishCartDraft() }
+            .store(in: &cancellables)
+
+        // Otra mesa (o fuera del POS): lo de los demás ya no aplica.
+        Publishers.CombineLatest($selectedTable.map { $0?.id }.removeDuplicates(), $currentScreen.removeDuplicates())
+            .sink { [weak self] _ in
+                if self?.remoteDrafts.isEmpty == false { self?.remoteDrafts = [] }
+            }
+            .store(in: &cancellables)
     }
 
-    private func publishPresence() {
+    private func publishPresence(force: Bool = false) {
         let onPOS = currentScreen == .pos
         socketService.emitPresence(
             by: employeeName,
             tableId: onPOS ? selectedTable?.id : nil,
-            payingOrderId: onPOS && showingPayment ? currentOrderId : nil
+            payingOrderId: onPOS && showingPayment ? currentOrderId : nil,
+            force: force
         )
+    }
+
+    private func publishCartDraft() {
+        guard currentScreen == .pos, let tableId = selectedTable?.id else { return }
+        let unsent = cart.filter { !$0.sentToKitchen && $0.itemId == nil }
+        socketService.emitCartDraft(tableId: tableId, by: employeeName, items: unsent)
+    }
+
+    /// Lo que OTROS iPads están capturando (sin mandar) en la mesa abierta aquí.
+    /// Solo se muestra; no se puede editar ni mandar desde este iPad.
+    @Published private(set) var remoteDrafts: [RemoteCartDraft] = []
+
+    private func applyRemoteDraft(_ dict: [String: Any]) {
+        guard let tableId = dict["tableId"] as? String, tableId == selectedTable?.id,
+              currentScreen == .pos,
+              let deviceId = dict["deviceId"] as? String, deviceId != SocketService.deviceId else { return }
+        var items: [CartItem] = []
+        if let raw = dict["items"], let data = try? JSONSerialization.data(withJSONObject: raw) {
+            items = (try? JSONDecoder().decode([CartItem].self, from: data)) ?? []
+        }
+        let by = (dict["by"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        var next = remoteDrafts.filter { $0.deviceId != deviceId }
+        if !items.isEmpty {
+            next.append(RemoteCartDraft(deviceId: deviceId, by: by, items: items))
+        }
+        remoteDrafts = next
     }
 
     /// Quién (otro iPad) está cobrando la cuenta abierta en este, si alguien.
@@ -904,6 +945,9 @@ class POSViewModel: ObservableObject {
     private func setupSocketCallbacks() {
         socketService.onPresenceSync = { [weak self] rows in
             Task { @MainActor in self?.applyPresenceSync(rows) }
+        }
+        socketService.onCartDraft = { [weak self] dict in
+            Task { @MainActor in self?.applyRemoteDraft(dict) }
         }
 
         socketService.onTableUpdated = { [weak self] dict in
@@ -1820,6 +1864,8 @@ class POSViewModel: ObservableObject {
     /// Volvió la conexión / la app al frente / poll de respaldo: re-sincroniza lo
     /// que un evento de socket perdido pudo dejar viejo (caja y mesa abierta).
     func resyncAfterGap() async {
+        // Latido: el servidor suelta la presencia a los 10 min sin noticias.
+        publishPresence(force: true)
         await refreshCashRegisterSilently()
         if currentScreen == .pos { await refreshOrderFromSocket() }
     }
@@ -2258,6 +2304,13 @@ class POSViewModel: ObservableObject {
             
             print("✅ selectedTable ahora es: \(selectedTable?.id ?? "nil")")
             currentScreen = .pos
+        } else if otherDevicesPresence.contains(where: { $0.tableId == table.id }),
+                  let guests = table.guestCount, guests > 0 {
+            // Otro iPad ya abrió esta mesa (y ya dijo cuántas personas): no se
+            // vuelve a preguntar, se entra directo con su número.
+            selectedTable = table
+            tempGuestCount = guests
+            confirmInitialGuestCount()
         } else {
             // Available table — ask for guest count
             print("🏠 Mesa DISPONIBLE - estableciendo selectedTable y mostrando diálogo")
@@ -6454,4 +6507,21 @@ struct DevicePresence: Equatable {
 struct TablePresenceBadge: Equatable {
     let label: String
     let isPaying: Bool
+}
+
+
+struct RemoteCartDraft: Equatable {
+    let deviceId: String
+    let by: String?
+    let items: [CartItem]
+
+    static func == (a: RemoteCartDraft, b: RemoteCartDraft) -> Bool {
+        a.deviceId == b.deviceId && a.items.map(\.id) == b.items.map(\.id)
+            && a.items.map(\.quantity) == b.items.map(\.quantity)
+    }
+
+    var displayName: String {
+        guard let by, let first = by.split(separator: " ").first else { return "Otro iPad" }
+        return String(first)
+    }
 }

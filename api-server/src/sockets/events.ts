@@ -71,6 +71,29 @@ function broadcastPresence() {
   io?.to("room:pos").emit("presence:sync", presencePayload());
 }
 
+// ── Lo que cada iPad está capturando (sin mandar) ────────────────────────
+// Se reenvía SOLO a los iPads que tienen abierta esa misma mesa (por presencia),
+// no a todos: es lo que más pesa (renglones completos) y a nadie más le sirve.
+// Uno por dispositivo (un iPad tiene una mesa abierta a la vez). En memoria.
+type CartDraft = { deviceId: string; by: string | null; tableId: string; items: unknown[] };
+const cartDrafts = new Map<string, CartDraft>();
+const MAX_DRAFT_ITEMS = 300;
+
+function relayDraft(tableId: string, payload: { tableId: string; deviceId: string; by: string | null; items: unknown[] }) {
+  for (const p of presence.values()) {
+    if (p.tableId === tableId && p.deviceId !== payload.deviceId) {
+      io?.to(p.socketId).emit("cart:draft", payload);
+    }
+  }
+}
+
+function dropDraft(deviceId: string) {
+  const draft = cartDrafts.get(deviceId);
+  if (!draft) return;
+  cartDrafts.delete(deviceId);
+  relayDraft(draft.tableId, { tableId: draft.tableId, deviceId, by: draft.by, items: [] });
+}
+
 /** La cuenta ya se cobró/canceló: nadie la sigue "cobrando". */
 export function clearPayingLock(orderId: string) {
   let changed = false;
@@ -84,7 +107,7 @@ setInterval(() => {
   const now = Date.now();
   let changed = false;
   for (const [id, p] of presence) {
-    if (now - p.at >= PRESENCE_TTL_MS) { presence.delete(id); changed = true; }
+    if (now - p.at >= PRESENCE_TTL_MS) { presence.delete(id); changed = true; dropDraft(id); }
   }
   if (changed) broadcastPresence();
 }, 60_000).unref();
@@ -144,9 +167,37 @@ export function initSocket(socketServer: SocketServer) {
       };
       const prev = presence.get(deviceId);
       presence.set(deviceId, next);
+      if (prev?.tableId !== next.tableId) {
+        // Se salió de esa mesa: lo que capturaba ahí deja de verse en los demás.
+        if (cartDrafts.get(deviceId)?.tableId !== next.tableId) dropDraft(deviceId);
+        // Entró a una mesa: ve de una vez lo que otros ya están capturando.
+        if (next.tableId) {
+          for (const d of cartDrafts.values()) {
+            if (d.tableId === next.tableId && d.deviceId !== deviceId) {
+              socket.emit("cart:draft", { tableId: d.tableId, deviceId: d.deviceId, by: d.by, items: d.items });
+            }
+          }
+        }
+      }
       if (!prev || prev.tableId !== next.tableId || prev.payingOrderId !== next.payingOrderId || prev.by !== next.by) {
         broadcastPresence();
       }
+    });
+
+    socket.on("cart:draft", (payload: any) => {
+      const deviceId = typeof payload?.deviceId === "string" ? payload.deviceId : "";
+      const tableId = typeof payload?.tableId === "string" ? payload.tableId : "";
+      if (!deviceId || !tableId) return;
+      const items = Array.isArray(payload?.items) ? payload.items.slice(0, MAX_DRAFT_ITEMS) : [];
+      const by = typeof payload?.by === "string" && payload.by.trim() ? payload.by.trim() : null;
+      const prev = cartDrafts.get(deviceId);
+      if (prev && prev.tableId !== tableId) dropDraft(deviceId);
+      if (items.length === 0) {
+        if (cartDrafts.has(deviceId)) dropDraft(deviceId);
+        return;
+      }
+      cartDrafts.set(deviceId, { deviceId, by, tableId, items });
+      relayDraft(tableId, { tableId, deviceId, by, items });
     });
 
     socket.on("online_order:release", (payload: any) => {
@@ -168,7 +219,7 @@ export function initSocket(socketServer: SocketServer) {
       }
       let presenceChanged = false;
       for (const [id, p] of presence) {
-        if (p.socketId === socket.id) { presence.delete(id); presenceChanged = true; }
+        if (p.socketId === socket.id) { presence.delete(id); presenceChanged = true; dropDraft(id); }
       }
       if (presenceChanged) broadcastPresence();
     });

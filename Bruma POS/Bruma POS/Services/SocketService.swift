@@ -19,6 +19,8 @@ class SocketService: ObservableObject {
     var onTableUpdated: (([String: Any]) -> Void)?
     /// Lista de quién está en qué mesa y quién cobra qué cuenta (todos los iPads).
     var onPresenceSync: (([[String: Any]]) -> Void)?
+    /// Lo que otro iPad captura (sin mandar) en la mesa que este tiene abierta.
+    var onCartDraft: (([String: Any]) -> Void)?
     var onTableLayoutUpdated: (([[String: Any]]) -> Void)?
     var onTableMerged: (([String: Any]) -> Void)?
     var onTableUnmerged: (([String: Any]) -> Void)?
@@ -78,6 +80,12 @@ class SocketService: ObservableObject {
             // El servidor borra nuestra presencia al desconectarnos: se reenvía.
             if let last = self.lastPresence {
                 self.socket?.emit("presence:set", last)
+            }
+            // El servidor también tiró nuestro borrador compartido: se reenvía.
+            if let draft = self.lastDraft,
+               let json = try? JSONSerialization.jsonObject(with: draft.data) {
+                self.socket?.emit("cart:draft", ["deviceId": Self.deviceId, "tableId": draft.tableId,
+                                                 "by": self.lastPresence?["by"] ?? "", "items": json])
             }
             if self.hasConnectedOnce {
                 self.onReconnect?()
@@ -168,6 +176,10 @@ class SocketService: ObservableObject {
             }
             print("🪑 Table updated: \(tableId)")
             self?.onTableUpdated?(dict)
+        }
+
+        socket?.on("cart:draft") { [weak self] data, _ in
+            if let dict = data.first as? [String: Any] { self?.onCartDraft?(dict) }
         }
 
         socket?.on("presence:sync") { [weak self] data, _ in
@@ -270,6 +282,20 @@ class SocketService: ObservableObject {
         guard force || payload != lastPresence else { return }
         lastPresence = payload
         if isConnected { socket?.emit("presence:set", payload) }
+    }
+
+    /// Renglones sin mandar de la mesa abierta (vacío = ya no hay). Se manda solo
+    /// si cambió; el servidor lo reenvía solo a quien tenga esa mesa abierta.
+    private var lastDraft: (tableId: String, data: Data)?
+    func emitCartDraft(tableId: String, by: String?, items: [CartItem]) {
+        // Nada que compartir y nada compartido antes en esta mesa: no hay aviso.
+        if items.isEmpty, lastDraft?.tableId != tableId { return }
+        guard let data = try? JSONEncoder().encode(items) else { return }
+        if let last = lastDraft, last.tableId == tableId, last.data == data { return }
+        guard isConnected,
+              let json = try? JSONSerialization.jsonObject(with: data) else { return }
+        lastDraft = (tableId, data)
+        socket?.emit("cart:draft", ["deviceId": Self.deviceId, "tableId": tableId, "by": by ?? "", "items": json])
     }
 
     func emitOnlineOrderRelease(orderId: String) {

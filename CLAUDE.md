@@ -430,9 +430,13 @@ disparan al TOCAR (`InstantKeyStyle`, `PrimitiveButtonStyle` con
 `.contentShape(Rectangle())`: el `glassEffect` no cuenta para hit-testing, así
 que sin eso solo el glifo era tocable y los taps rápidos se perdían. No lo
 regreses a `.buttonStyle(.plain)`. También acepta **teclado físico** (Magic
-Keyboard): toma el foco al aparecer (`focusable(interactions: .edit)` +
-`onKeyPress`); los dígitos teclean, Borrar es retroceso y Esc limpia. Una
-pantalla de PIN nueva que use este componente lo hereda sin hacer nada.
+Keyboard) con `HardwareKeyCapture`: una vista UIKit invisible que se vuelve primer
+respondedor y lee `pressesBegan` (dígitos, Borrar = retroceso, Esc = limpiar); la tecla
+en pantalla se ilumina al teclearla. NO regresarlo a `.focusable` + `onKeyPress`: en
+iPad no recibía nada (iPadOS casi nunca da foco a una vista que no es campo de texto).
+Con dos numpads (Caja + re-bloqueo encima) gana el último; al irse, el de abajo lo
+recupera; tocar una tecla en pantalla le regresa el teclado a ESE numpad aunque un
+campo de texto lo tuviera. Una pantalla de PIN nueva que use este componente lo hereda.
 
 **`cashRegisterOpen` nunca baja a `false` por falla de red** (`refreshCashRegisterSilently`
 regresa `nil` y no toca nada). Antes `try? … ?? false` lo dejaba "cerrada" con cualquier
@@ -458,6 +462,15 @@ los 10 min. Tarjetas/mapa/iPhone muestran "Ana" o "Cobrando · Ana"
 cobro:** si otro iPad cobra la cuenta abierta (`currentOrderPayingBy`), no se puede mandar a
 cocina ni cobrar (lo mandado no entraría en ese cobro). `emitOrderPaid` / cancelada sueltan
 el bloqueo.
+**Lo capturado sin mandar se ve en vivo en los otros iPads de la MISMA mesa** (`cart:draft`):
+cada iPad manda sus renglones no enviados (debounce 350 ms, solo si cambiaron) y el servidor
+los reenvía SOLO a los sockets cuya presencia está en esa mesa (no a todos: es lo que más
+pesa). Se muestran aparte y de solo lectura (`RemoteDraftsView`, `Styles/`, en
+`membershipExceptions`): editarlos o mandarlos desde otro iPad los duplicaría. Al mandarse
+desaparecen de ahí y entran como platillos enviados por `order:updated`. La presencia lleva
+latido cada 60 s (`resyncAfterGap`); sin él caducaba a los 10 min con el mesero en la mesa.
+Entrar a una mesa libre que otro iPad ya abrió (presencia + `guestCount`) no vuelve a
+preguntar personas.
 **`table:updated` va armado** (`tableSnapshot`: cuenta activa + unión, `enriched: true`) y el
 iPad lo aplica sin pedir nada (`applyTableSnapshot`); antes cada iPad hacía ~3 GET por evento.
 `order:paid` trae `tableId` y solo refresca la cuenta abierta o delivery si le toca.

@@ -326,6 +326,12 @@ struct CartView: View {
             
             if vm.isEmployeeOrder && vm.employeeOrderTab == 1 {
                 EmployeeOrderHistoryView(vm: vm)
+            } else if vm.cart.isEmpty && !vm.remoteDrafts.isEmpty {
+                // Aquí no hay nada, pero otro iPad está capturando esta mesa.
+                ScrollView {
+                    RemoteDraftsView(drafts: vm.remoteDrafts)
+                        .padding(16)
+                }
             } else if vm.cart.isEmpty {
                 Spacer()
                 VStack(spacing: 14) {
@@ -345,6 +351,8 @@ struct CartView: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 8) {
+                        // Lo que otro iPad captura en esta mesa (sin mandar), arriba.
+                        RemoteDraftsView(drafts: vm.remoteDrafts)
                         ForEach(vm.cartRenderElements) { renderElement in
                             switch renderElement {
                             case .promotionGroup(let group, let showCourseHeader, let showSeatHeader):

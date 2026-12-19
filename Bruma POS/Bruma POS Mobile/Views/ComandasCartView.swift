@@ -37,7 +37,13 @@ struct ComandasCartView: View {
 
             Rectangle().fill(Color.white.opacity(0.1)).frame(height: 1)
 
-            if vm.cart.isEmpty {
+            if vm.cart.isEmpty && !vm.remoteDrafts.isEmpty {
+                // Aquí no hay nada, pero otro dispositivo está capturando esta mesa.
+                ScrollView(showsIndicators: false) {
+                    RemoteDraftsView(drafts: vm.remoteDrafts)
+                        .padding(16)
+                }
+            } else if vm.cart.isEmpty {
                 emptyState
             } else {
                 itemsList
@@ -95,6 +101,9 @@ struct ComandasCartView: View {
     private var itemsList: some View {
         ScrollView(showsIndicators: false) {
             LazyVStack(spacing: 8) {
+                RemoteDraftsView(drafts: vm.remoteDrafts)
+                    .padding(.horizontal, 16)
+                    .padding(.top, vm.remoteDrafts.isEmpty ? 0 : 12)
                 ForEach(seatsInCart, id: \.self) { seat in
                     seatSectionLabel(seat)
                     ForEach(Array(vm.cart.enumerated()).filter { $0.element.seat == seat }, id: \.element.id) { index, item in
